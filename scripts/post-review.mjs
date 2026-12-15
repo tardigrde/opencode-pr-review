@@ -35,10 +35,10 @@ export function findExistingReview(
         review.state !== "PENDING" &&
         review.user?.login === botLogin &&
         typeof review.body === "string" &&
-        // Skip only reviews that carry another reviewer's marker. A bot review
-        // with no marker still counts, as before reviewer ids existed.
-        (parseMarker(lastLine(review.body) ?? "")?.reviewerId ?? reviewerId) ===
-          reviewerId,
+        // A review with no marker counts only for the default reviewer, as
+        // before reviewer ids existed; a named reviewer ignores it.
+        (parseMarker(lastLine(review.body) ?? "")?.reviewerId ??
+          DEFAULT_REVIEWER) === reviewerId,
     )
     .sort((left, right) => {
       const leftTime = new Date(

@@ -116,6 +116,25 @@ describe("reviewer markers", () => {
     assert.equal(findExistingReview(reviews, bot, head, base), undefined);
   });
 
+  test("an unmarked bot review does not hide a named reviewer's review", () => {
+    const reviews = [
+      review(1, "security", "2026-12-01T00:00:00Z"),
+      {
+        id: 2,
+        state: "COMMENTED",
+        user: { login: bot, type: "Bot" },
+        body: "another action",
+        submitted_at: "2026-12-02T00:00:00Z",
+      },
+    ];
+    assert.equal(
+      findExistingReview(reviews, bot, head, base, "security").id,
+      1,
+    );
+    // The default reviewer keeps the old rule: the latest bot review counts.
+    assert.equal(findExistingReview(reviews, bot, head, base), undefined);
+  });
+
   test("the default reviewer still finds an old review", () => {
     const reviews = [
       review(1, "default", "2026-12-01T00:00:00Z"),
