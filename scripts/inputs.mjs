@@ -13,6 +13,17 @@ const DEFAULTS = {
 export const REVIEWER_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/;
 
 /**
+ * @param {string} value
+ * @returns {boolean}
+ */
+function httpsOrLoopback(value) {
+  return (
+    /^https:\/\/[^\s]+$/.test(value) ||
+    /^http:\/\/127\.0\.0\.1(:\d+)?(\/[^\s]*)?$/.test(value)
+  );
+}
+
+/**
  * @param {Record<string, string | undefined>} env
  * @param {string} name
  * @returns {string | undefined}
@@ -106,6 +117,7 @@ export function readInputs(env = process.env) {
     ["INPUT_API_BASE_URL", "api-base-url"],
     ["INPUT_API_TOKEN", "api-token"],
     ["INPUT_PROXY_UPSTREAM", "proxy-upstream"],
+    ["INPUT_RUN_AS_USER", "run-as-user"],
   ]) {
     protectedOnly(name, input);
   }
@@ -123,20 +135,28 @@ export function readInputs(env = process.env) {
   if (Boolean(apiBaseUrl) !== Boolean(apiToken)) {
     throw new InputError("api-base-url and api-token go together");
   }
-  if (apiBaseUrl && !/^https?:\/\/[^\s]+$/.test(apiBaseUrl)) {
-    throw new InputError("api-base-url must be an http(s) URL");
+  if (apiBaseUrl && !httpsOrLoopback(apiBaseUrl)) {
+    throw new InputError(
+      "api-base-url must be an https URL, or http on 127.0.0.1",
+    );
   }
   const proxyUpstream = optional(env, "INPUT_PROXY_UPSTREAM") ?? "";
-  if (
-    proxyUpstream &&
-    !/^https:\/\/[^\s]+$/.test(proxyUpstream) &&
-    // A loopback upstream is for tests (the isolation check).
-    !/^http:\/\/127\.0\.0\.1(:\d+)?(\/[^\s]*)?$/.test(proxyUpstream)
-  ) {
+  // A loopback upstream is for tests (the isolation check).
+  if (proxyUpstream && !httpsOrLoopback(proxyUpstream)) {
     throw new InputError("proxy-upstream must be an https URL");
   }
 
   const apiKey = optional(env, "INPUT_OPENCODE_API_KEY") ?? "";
+  if (apiBaseUrl && apiKey) {
+    throw new InputError(
+      "use opencode-api-key or api-base-url with api-token, not both",
+    );
+  }
+  if (apiBaseUrl && proxyUpstream) {
+    throw new InputError(
+      "proxy-upstream is for the built-in proxy; it does not work with api-base-url",
+    );
+  }
   if (!apiKey && !apiBaseUrl) {
     throw new InputError("opencode-api-key is required");
   }
@@ -160,6 +180,7 @@ export function readInputs(env = process.env) {
       );
     }
   }
+  // The action.yml default is empty, so a value here was set on purpose.
   const runAsUser = optional(env, "INPUT_RUN_AS_USER") ?? "agentrun";
   if (!/^[a-z_][a-z0-9_-]{0,31}$/.test(runAsUser)) {
     throw new InputError("run-as-user must be a plain unix user name");

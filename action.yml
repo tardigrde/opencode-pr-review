@@ -23,7 +23,7 @@ inputs:
     required: false
     default: ""
   prompt-file:
-    description: Repo-relative prompt path read from the base commit
+    description: Repo-relative prompt path. Direct mode reads it from the PR base commit; protected mode from the default-branch commit of the run
     required: false
     default: ""
   max-findings:
@@ -87,9 +87,9 @@ inputs:
     required: false
     default: ""
   run-as-user:
-    description: Protected mode. Unix user for the model process; created with sudo if missing
+    description: Protected mode. Unix user for the model process (default agentrun); created with sudo if missing
     required: false
-    default: agentrun
+    default: ""
   allow-shell:
     description: Protected mode. Let the model run commands to prove findings
     required: false

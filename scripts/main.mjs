@@ -11,6 +11,7 @@ import {
   secretValues,
 } from "./redact.mjs";
 import {
+  checkCheckoutCredentials,
   checkGitCredentials,
   collectDiff,
   DiffTooLargeError,
@@ -218,7 +219,12 @@ export async function main() {
   const rawSince = process.env.INPUT_SINCE_SHA;
   if (rawSince && /^[0-9a-f]{40}$/.test(rawSince)) runInfo.sinceSha = rawSince;
 
-  const protectedMode = process.env.INPUT_MODE === "protected";
+  // Validate the mode first, so a typo cannot fall back to a green skip.
+  const rawMode = process.env.INPUT_MODE ?? "";
+  if (rawMode && rawMode !== "direct" && rawMode !== "protected") {
+    throw new Error("mode must be direct or protected");
+  }
+  const protectedMode = rawMode === "protected";
   if (!protectedMode) {
     // Direct mode skips a fork before it even reads the key.
     const skipReason = eventSkipReason(event, process.env);
@@ -251,8 +257,12 @@ export async function main() {
       expectedHeadSha: inputs.expectedHeadSha,
       allowedDispatchers: inputs.allowedDispatchers,
     });
+    if (target.prNumber) runInfo.pullNumber = target.prNumber;
+    if (target.expectedHeadSha) runInfo.headSha = target.expectedHeadSha;
     if (target.skip) return skip(target.skip);
     const pull = await client.getPull(/** @type {number} */ (target.prNumber));
+    if (typeof pull?.head?.sha === "string") runInfo.headSha = pull.head.sha;
+    if (typeof pull?.base?.sha === "string") runInfo.baseSha = pull.base.sha;
     const reason = protectedPullSkipReason(pull, target);
     if (reason) return skip(reason);
     pr = pull;
@@ -271,8 +281,21 @@ export async function main() {
   runInfo.baseSha = baseSha ?? null;
   runInfo.sinceSha = inputs.sinceSha || null;
 
-  validateRepo({ workspace, baseSha, headSha });
-  checkGitCredentials(workspace);
+  try {
+    validateRepo({ workspace, baseSha, headSha });
+  } catch (error) {
+    // A push between the checkout and the API call: a newer run reviews it.
+    if (
+      protectedMode &&
+      error instanceof Error &&
+      error.message.startsWith("Checked-out HEAD")
+    ) {
+      return skip(error.message);
+    }
+    throw error;
+  }
+  if (protectedMode && inputs.allowShell) checkCheckoutCredentials(workspace);
+  else checkGitCredentials(workspace);
 
   let local;
   try {
@@ -505,16 +528,18 @@ async function runProtected({ inputs, workspace, prompt }) {
   preflight();
   ensureUser(user);
   killUser(user);
-  const sandbox = createAgentSandbox({
-    source: workspace,
-    user,
-    allowShell: inputs.allowShell,
-  });
+  /** @type {ReturnType<typeof createAgentSandbox> | undefined} */
+  let sandbox;
   /** @type {{bin: string, cleanup: () => void} | undefined} */
   let cli;
   /** @type {{baseUrl: string, token: string, close: () => Promise<void>} | undefined} */
   let proxy;
   try {
+    sandbox = createAgentSandbox({
+      source: workspace,
+      user,
+      allowShell: inputs.allowShell,
+    });
     cli = shareCli(opencodeBin(), { copy: !process.env.OPENCODE_BIN });
     // Before the proxy starts: setup code cannot reach the model.
     if (inputs.setupCommand) {
@@ -552,10 +577,10 @@ async function runProtected({ inputs, workspace, prompt }) {
       runAs: user,
     });
   } finally {
-    killUser(user);
     await proxy?.close();
-    removeAgentSandbox(sandbox.root);
     cli?.cleanup();
+    killUser(user);
+    if (sandbox) removeAgentSandbox(sandbox.root);
   }
 }
 
@@ -653,6 +678,13 @@ async function deliver(context, review) {
         "A secret value appeared in rendered review text; refusing to post",
       );
     }
+  }
+  // The model run can be long: do not deliver findings for a moved head.
+  const latest = await context.client.getPull(context.pullNumber);
+  if (latest?.head?.sha !== headSha) {
+    return skip(
+      `head moved from ${headSha} to ${latest?.head?.sha ?? "unknown"}`,
+    );
   }
   writeFindingsFile(inputs.reviewerId, serialized);
 

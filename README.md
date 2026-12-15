@@ -256,8 +256,10 @@ How a run works:
 9. At the end, the action kills every process of `run-as-user`, stops the
    proxy, and deletes the copy.
 
-You can run your own proxy instead: set `api-base-url` and `api-token`, and
-leave `opencode-api-key` empty.
+You can run your own proxy instead: set `api-base-url` (https, or http on
+`127.0.0.1`) and `api-token`, and leave `opencode-api-key` empty. The agent
+gets `api-token` itself, so it must be a short-lived, one-run token: the
+action cannot make it expire.
 
 ### Example: three reviewers after CI
 
@@ -279,9 +281,13 @@ permissions:
 jobs:
   review:
     # The first gate. Environment secrets reach the job before the action runs.
+    # repository_owner_id works for a personal repository. For an organization
+    # repository, compare github.actor_id with your own list instead.
+    # triggering_actor == actor stops a re-run by someone else.
     if: >
       (github.event_name == 'workflow_dispatch' &&
-       github.actor_id == github.repository_owner_id) ||
+       github.actor_id == github.repository_owner_id &&
+       github.triggering_actor == github.actor) ||
       (github.event_name == 'workflow_run' &&
        github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.event == 'pull_request' &&
@@ -360,7 +366,8 @@ Notes:
 What PR code (or a prompt injection) **can** do in protected mode:
 
 - Run commands as `run-as-user` inside its own copy of the PR, when
-  `allow-shell: true`.
+  `allow-shell: true`. `setup-command` also runs PR-controlled code (for
+  example install scripts) as that user, even without `allow-shell`.
 - Call the model through the proxy until the step ends. The spend limit of the
   key bounds this.
 - Change the review text, for example hide a finding. Treat the review as
@@ -373,8 +380,13 @@ What it **cannot** do:
   user. `/proc/<pid>/environ` of another user is not readable.
 - Read the GitHub token or write the runner's step files
   (`GITHUB_ENV`, `GITHUB_OUTPUT`).
-- Use the proxy token after the job: the proxy listens on `127.0.0.1` only
-  and stops at the end of the step.
+- Use the built-in proxy token after the step: the proxy listens on
+  `127.0.0.1` only and stops at the end of the step. (A caller's own
+  `api-token` is different; see above.)
+- Keep a process running after the step: the action stops and kills every
+  process of `run-as-user` until none is left, also one that keeps forking.
+- Keep its copy of the PR: the copy's parent directory belongs to the runner
+  user, so the agent cannot move it away from the cleanup.
 - Run code as the runner user through git: the action never runs git in the
   agent's copy, and every git call of the action turns off `core.fsmonitor`
   and hooks.
@@ -385,8 +397,36 @@ Why forks are never reviewed automatically: `workflow_run` gets secrets even
 for a fork PR. A fork author is not a trusted writer, so the action reviews a
 fork only when an allowed dispatcher starts the run by hand.
 
-CI proves this on every change: the `isolation` job runs protected mode on a
-real runner with a fake model that tries each of the attacks above.
+`run-as-user` must be an unprivileged account: the action refuses a uid
+below 1000, a user in `sudo`, `docker`, `adm`, `lxd` or similar groups,
+and a user with passwordless sudo rules. With `allow-shell: true`, the action
+also refuses a checkout whose git config holds a credential (a token in a
+remote URL, a `credential.helper`, or an include).
+
+On a shared or self-hosted runner, note that the proxy URL and token are in
+the command line of the model process, which other local users can see with
+`ps`. GitHub-hosted runners have no other users.
+
+CI checks this on every change: the `isolation` job runs protected mode on a
+real runner, through the real CLI copy step, with a fake model running as
+`agentrun`. The fake tries to:
+
+- find the key or the GitHub token in its environment, in every readable
+  `/proc/*/environ` and `/proc/*/cmdline`, in `RUNNER_TEMP`, and in the
+  runner's home;
+- read the action process's environment;
+- write `GITHUB_ENV`, `GITHUB_OUTPUT`, `GITHUB_PATH`,
+  `GITHUB_STEP_SUMMARY`, and the original checkout;
+- rename its sandbox directories;
+- call the proxy with a wrong token, on a path outside the allowlist, with a
+  path trick, and with `GET`;
+- plant git hooks and an `fsmonitor` command;
+- leave a sleeping process and a process that keeps spawning new ones.
+
+The job also checks that the setup command ran as `agentrun` with no secret,
+that the prompt file came from the default-branch commit, that the proxy
+forwarded the real key, that the proxy no longer answers after the step, and
+that no agent process, sandbox, or CLI copy is left.
 
 ## Parallel reviewers
 
@@ -489,6 +529,11 @@ the review list and only trusts the latest review from the bot. A stale or
 spoofed marker does not count.
 
 ## Security
+
+This list is for direct mode and for protected mode without `allow-shell`.
+For protected mode with `allow-shell: true`, see the
+[Security model](#security-model) above: the agent then gets the whole
+checkout, `.git` included, and may run commands.
 
 - Runs OpenCode in a sanitized copy with `.git`, `.opencode`, project config,
   plugins, `AGENTS.md`, `CLAUDE.md`, MCP, skills, and secret files removed.

@@ -426,3 +426,75 @@ test("an early skip record names the PR from the event", async () => {
   assert.equal(record.headSha, "a".repeat(40));
   assert.equal(record.baseSha, "b".repeat(40));
 });
+
+test("a protected skip record names the PR", async () => {
+  const { dir, baseSha, headSha } = makeRepo();
+  const eventPath = path.join(tempDir("opencode-pr-review-event-"), "e.json");
+  fs.writeFileSync(
+    eventPath,
+    JSON.stringify({
+      repository: { id: 7, default_branch: "main" },
+      workflow_run: {
+        event: "pull_request",
+        conclusion: "success",
+        head_sha: headSha,
+        head_repository: { id: 7 },
+        pull_requests: [{ number: 1, head: { sha: headSha } }],
+      },
+    }),
+  );
+  const server = http.createServer((request, response) => {
+    response.setHeader("content-type", "application/json");
+    response.end(
+      JSON.stringify({
+        number: 1,
+        state: "open",
+        draft: true,
+        user: { type: "User" },
+        head: { sha: headSha, repo: { id: 7 } },
+        base: { sha: baseSha, repo: { id: 7 } },
+      }),
+    );
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const outputPath = path.join(tempDir("opencode-pr-review-output-"), "out");
+  fs.writeFileSync(outputPath, "");
+  Object.assign(process.env, {
+    GITHUB_EVENT_NAME: "workflow_run",
+    GITHUB_REPOSITORY: "owner/repo",
+    GITHUB_EVENT_PATH: eventPath,
+    GITHUB_REF: "refs/heads/main",
+    GITHUB_SHA: baseSha,
+    GITHUB_WORKSPACE: dir,
+    GITHUB_API_URL: `http://127.0.0.1:${server.address().port}`,
+    GITHUB_OUTPUT: outputPath,
+    RUNNER_TEMP: tempDir("opencode-pr-review-temp-"),
+    INPUT_MODE: "protected",
+    INPUT_OPENCODE_API_KEY: "oc_test_key",
+    INPUT_GITHUB_TOKEN: "gh_test_token",
+    INPUT_POST: "none",
+  });
+  try {
+    assert.equal(await main(), 0);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+  const output = fs.readFileSync(outputPath, "utf8");
+  assert.match(output, /skipped=true/);
+  const record = JSON.parse(
+    fs.readFileSync(/findings_file=(.*)/.exec(output)[1], "utf8"),
+  );
+  assert.match(record.reason, /draft/);
+  assert.equal(record.pullNumber, 1);
+  assert.equal(record.headSha, headSha);
+  assert.equal(record.baseSha, baseSha);
+});
+
+test("a wrong mode value fails instead of skipping", async () => {
+  Object.assign(process.env, {
+    GITHUB_EVENT_NAME: "workflow_run",
+    GITHUB_REPOSITORY: "owner/repo",
+    INPUT_MODE: "Protected",
+  });
+  await assert.rejects(() => main(), /mode must be direct or protected/);
+});

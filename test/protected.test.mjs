@@ -1,13 +1,24 @@
 import assert from "node:assert/strict";
 import http from "node:http";
 import { describe, test } from "node:test";
-import { GIT_SAFETY } from "../scripts/collect-diff.mjs";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  collectDiff,
+  credentialConfigKey,
+  GIT_SAFETY,
+  listTrackedFiles,
+  validateRepo,
+} from "../scripts/collect-diff.mjs";
 import { readInputs } from "../scripts/inputs.mjs";
 import { createKeyProxy, startKeyProxy } from "../scripts/key-proxy.mjs";
 import {
   asUserArgs,
   ProtectedModeError,
   protectedPullSkipReason,
+  privilegedReason,
   protectedTarget,
 } from "../scripts/protected.mjs";
 import { buildChildEnv } from "../scripts/run-opencode.mjs";
@@ -428,5 +439,170 @@ describe("key proxy", () => {
     await withProxy(fetch, async (proxy) => {
       assert.match(proxy.baseUrl, /^http:\/\/127\.0\.0\.1:\d+\/v1$/);
     });
+  });
+});
+
+describe("review fixes: inputs", () => {
+  const base = { INPUT_OPENCODE_API_KEY: "k", INPUT_GITHUB_TOKEN: "t" };
+
+  test("every protected-only input is refused in direct mode", () => {
+    for (const [name, value] of [
+      ["INPUT_PR_NUMBER", "5"],
+      ["INPUT_EXPECTED_HEAD_SHA", "a".repeat(40)],
+      ["INPUT_ALLOWED_DISPATCHERS", "1"],
+      ["INPUT_SETUP_COMMAND", "npm ci"],
+      ["INPUT_API_BASE_URL", "https://proxy.example"],
+      ["INPUT_API_TOKEN", "x"],
+      ["INPUT_PROXY_UPSTREAM", "https://up.example"],
+      ["INPUT_RUN_AS_USER", "agentrun"],
+      ["INPUT_ALLOW_SHELL", "true"],
+    ]) {
+      assert.throws(
+        () => readInputs({ ...base, [name]: value }),
+        /needs mode: protected/,
+        name,
+      );
+    }
+  });
+
+  test("the key and a caller proxy are not mixed", () => {
+    const protectedBase = { ...base, INPUT_MODE: "protected" };
+    assert.throws(
+      () =>
+        readInputs({
+          ...protectedBase,
+          INPUT_API_BASE_URL: "https://proxy.example/v1",
+          INPUT_API_TOKEN: "x",
+        }),
+      /not both/,
+    );
+    assert.throws(
+      () =>
+        readInputs({
+          INPUT_GITHUB_TOKEN: "t",
+          INPUT_MODE: "protected",
+          INPUT_API_BASE_URL: "https://proxy.example/v1",
+          INPUT_API_TOKEN: "x",
+          INPUT_PROXY_UPSTREAM: "https://up.example",
+        }),
+      /built-in proxy/,
+    );
+    assert.throws(
+      () =>
+        readInputs({
+          INPUT_GITHUB_TOKEN: "t",
+          INPUT_MODE: "protected",
+          INPUT_API_BASE_URL: "http://proxy.example/v1",
+          INPUT_API_TOKEN: "x",
+        }),
+      /https/,
+    );
+  });
+});
+
+describe("review fixes: users and actors", () => {
+  test("a privileged or system user is refused", () => {
+    assert.match(privilegedReason({ uid: 0, groups: [] }), /system/);
+    assert.match(privilegedReason({ uid: 999, groups: [] }), /system/);
+    assert.match(privilegedReason({ uid: 65534, groups: [] }), /system/);
+    assert.match(
+      privilegedReason({ uid: 1001, groups: ["agentrun", "docker"] }),
+      /docker/,
+    );
+    assert.match(privilegedReason({ uid: 1001, groups: ["sudo"] }), /sudo/);
+    assert.equal(
+      privilegedReason({ uid: 1001, groups: ["agentrun"] }),
+      undefined,
+    );
+  });
+
+  test("a re-run by another user does not keep the fork permission", () => {
+    const dispatchEnv = {
+      ...env,
+      GITHUB_EVENT_NAME: "workflow_dispatch",
+      GITHUB_ACTOR: "owner",
+    };
+    const event = { repository: { id: 7, default_branch: "main" } };
+    const options = { prNumber: 5, allowedDispatchers: ["1001"] };
+    assert.equal(
+      protectedTarget(
+        event,
+        { ...dispatchEnv, GITHUB_TRIGGERING_ACTOR: "owner" },
+        options,
+      ).forkAllowed,
+      true,
+    );
+    assert.equal(
+      protectedTarget(
+        event,
+        { ...dispatchEnv, GITHUB_TRIGGERING_ACTOR: "someone-else" },
+        options,
+      ).forkAllowed,
+      false,
+    );
+  });
+});
+
+describe("review fixes: git", () => {
+  test("credential forms in git config are found", () => {
+    assert.equal(credentialConfigKey(["core.bare=false"]), undefined);
+    assert.equal(
+      credentialConfigKey(["remote.origin.url=https://github.com/o/r.git"]),
+      undefined,
+    );
+    assert.equal(
+      credentialConfigKey([
+        "remote.origin.url=https://x-access-token:abc@github.com/o/r.git",
+      ]),
+      "remote.origin.url",
+    );
+    assert.equal(
+      credentialConfigKey(["credential.helper=store"]),
+      "credential.helper",
+    );
+    assert.equal(
+      credentialConfigKey(["include.path=/tmp/other"]),
+      "include.path",
+    );
+    assert.equal(
+      credentialConfigKey([
+        "url.https://tok@github.com/.insteadof=https://github.com/",
+      ]),
+      "url.https://tok@github.com/.insteadof",
+    );
+  });
+
+  test("a planted fsmonitor does not run in the action's git calls", async () => {
+    const dir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "opencode-pr-review-fsmon-"),
+    );
+    const marker = path.join(dir, "..", `${path.basename(dir)}-pwned`);
+    try {
+      const git = (args) =>
+        execFileSync("git", ["-C", dir, ...args], { encoding: "utf8" });
+      git(["init", "-q", "-b", "main"]);
+      git(["config", "user.email", "t@example.com"]);
+      git(["config", "user.name", "T"]);
+      fs.writeFileSync(path.join(dir, "a.js"), "1\n");
+      git(["add", "-A"]);
+      git(["commit", "-qm", "base"]);
+      const baseSha = git(["rev-parse", "HEAD"]).trim();
+      fs.writeFileSync(path.join(dir, "a.js"), "1\n2\n");
+      git(["commit", "-qam", "head"]);
+      const headSha = git(["rev-parse", "HEAD"]).trim();
+      git(["config", "core.fsmonitor", `touch ${marker}`]);
+      fs.writeFileSync(
+        path.join(dir, ".git", "hooks", "reference-transaction"),
+        `#!/bin/sh\ntouch ${marker}\n`,
+        { mode: 0o755 },
+      );
+      validateRepo({ workspace: dir, baseSha, headSha });
+      listTrackedFiles(dir);
+      await collectDiff({ workspace: dir, baseSha, headSha, maxBytes: 10000 });
+      assert.equal(fs.existsSync(marker), false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(marker, { force: true });
+    }
   });
 });

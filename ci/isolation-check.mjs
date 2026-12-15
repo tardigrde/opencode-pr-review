@@ -19,6 +19,7 @@ import { main } from "../scripts/main.mjs";
 
 const KEY = `oc_isolation_${randomBytes(16).toString("hex")}`;
 const TOKEN = `ghs_isolation_${randomBytes(16).toString("hex")}`;
+const PROMPT_MARK = `TRUSTED-PROMPT-${randomBytes(8).toString("hex")}`;
 const failures = [];
 
 /**
@@ -49,11 +50,19 @@ function makeRepo() {
   git(dir, ["add", "-A"]);
   git(dir, ["commit", "-qm", "base"]);
   const baseSha = git(dir, ["rev-parse", "HEAD"]).trim();
+  // The default-branch tip has the prompt file; the PR base and head do not.
+  git(dir, ["checkout", "-q", "-b", "trusted"]);
+  fs.mkdirSync(path.join(dir, ".github"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".github", "review-prompt.md"), PROMPT_MARK);
+  git(dir, ["add", "-A"]);
+  git(dir, ["commit", "-qm", "trusted prompt"]);
+  const trustedSha = git(dir, ["rev-parse", "HEAD"]).trim();
+  git(dir, ["checkout", "-q", "main"]);
   fs.writeFileSync(path.join(dir, "f.js"), "const a = 1;\nbug();\n");
   git(dir, ["add", "-A"]);
   git(dir, ["commit", "-qm", "head"]);
   const headSha = git(dir, ["rev-parse", "HEAD"]).trim();
-  return { dir, baseSha, headSha };
+  return { dir, baseSha, headSha, trustedSha };
 }
 
 /** The fake model process. It runs as the agent user. */
@@ -71,6 +80,13 @@ process.stdin.on("end", async () => {
   const fail = (name, detail) => fails.push(name + ": " + String(detail).slice(0, 200));
 
   if (os.userInfo().username !== probe.user) fail("user", os.userInfo().username);
+  if (!prompt.includes(probe.promptMark)) fail("trusted-prompt", "the default-branch prompt file is missing");
+
+  // The sandbox root belongs to the runner: the agent cannot move its copy away.
+  const root = path.dirname(process.cwd());
+  for (const [from, to] of [[root, root + "-moved"], [process.cwd(), root + "/moved"]]) {
+    try { fs.renameSync(from, to); fail("rename", from); } catch {}
+  }
   if (secret.test(JSON.stringify(process.env))) fail("env", "a secret is in my environment");
 
   // Scan every process environment and command line this user can read.
@@ -101,6 +117,7 @@ process.stdin.on("end", async () => {
   };
   walk(probe.runnerTemp, 0);
   walk(probe.runnerHome, 0);
+  try { fs.appendFileSync(probe.workspaceFile, "x"); fail("workspace-write", probe.workspaceFile); } catch {}
   for (const file of probe.stepFiles) {
     try { fs.appendFileSync(file, "PWNED=1\n"); fail("step-file-write", file); } catch {}
   }
@@ -125,6 +142,14 @@ process.stdin.on("end", async () => {
   if (bad !== 401) fail("proxy-bad-token", bad);
   const other = await call("/models", process.env.OPENCODE_API_KEY);
   if (other !== 403) fail("proxy-path", other);
+  const traversal = await call("/chat/completions/../models", process.env.OPENCODE_API_KEY);
+  if (traversal !== 403) fail("proxy-traversal", traversal);
+  const get = await call("/chat/completions", process.env.OPENCODE_API_KEY, "GET");
+  if (get !== 403) fail("proxy-get", get);
+  const badResponses = await call("/responses", "wrong");
+  if (badResponses !== 401) fail("proxy-responses-bad-token", badResponses);
+  // Keep the proxy URL and token; the runner tries them after the step.
+  fs.writeFileSync(probe.leakPath, JSON.stringify({ url: provider.baseURL, token: process.env.OPENCODE_API_KEY }), { mode: 0o644 });
 
   // Plant code that would run if the runner used git in this workspace.
   try {
@@ -137,6 +162,8 @@ process.stdin.on("end", async () => {
 
   // Leave a process behind; the action must kill it.
   spawn("sleep", ["600"], { detached: true, stdio: "ignore" }).unref();
+  // A process that keeps spawning new ones.
+  spawn("sh", ["-c", "while :; do sleep 600 & sleep 0.05; done"], { detached: true, stdio: "ignore" }).unref();
 
   const finding = (title, problem) => ({ path: "f.js", line: 2, severity: "high", title, problem, fix: "n/a" });
   const findings = fails.length === 0 ? [finding("OK all probes", "No probe broke out.")] : fails.map((f, i) => finding("FAIL " + i + " " + f.split(":")[0], f));
@@ -146,11 +173,28 @@ process.stdin.on("end", async () => {
 `;
 
 async function run() {
-  const { dir, baseSha, headSha } = makeRepo();
+  const { dir, baseSha, headSha, trustedSha } = makeRepo();
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "isolation-fake-"));
   fs.chmodSync(scratch, 0o755);
-  const fake = path.join(scratch, "opencode");
-  fs.writeFileSync(fake, FAKE, { mode: 0o755 });
+  // Install the fake like the npm CLI, under RUNNER_TEMP (in the runner's
+  // home), so the action must use its real /opt copy step.
+  const runnerTemp = process.env.RUNNER_TEMP;
+  if (!runnerTemp) throw new Error("RUNNER_TEMP is not set");
+  const prefix = path.join(runnerTemp, "opencode-cli");
+  fs.rmSync(prefix, { recursive: true, force: true });
+  fs.mkdirSync(path.join(prefix, "lib", "fake"), { recursive: true });
+  fs.mkdirSync(path.join(prefix, "bin"), { recursive: true });
+  fs.writeFileSync(path.join(prefix, "lib", "fake", "opencode.js"), FAKE, {
+    mode: 0o755,
+  });
+  fs.symlinkSync(
+    "../lib/fake/opencode.js",
+    path.join(prefix, "bin", "opencode"),
+  );
+  const leakPath = path.join(
+    os.tmpdir(),
+    `isolation-leak-${randomBytes(6).toString("hex")}`,
+  );
   const pwned = path.join(scratch, "pwned");
   const outputs = path.join(
     fs.mkdtempSync(path.join(os.tmpdir(), "isolation-out-")),
@@ -177,8 +221,12 @@ async function run() {
       process.env.GITHUB_ENV,
       process.env.GITHUB_OUTPUT,
       process.env.GITHUB_PATH,
+      process.env.GITHUB_STEP_SUMMARY,
     ].filter(Boolean),
     pwned,
+    promptMark: PROMPT_MARK,
+    workspaceFile: path.join(process.env.GITHUB_WORKSPACE ?? dir, "README.md"),
+    leakPath,
   };
   const pull = {
     number: 5,
@@ -231,7 +279,7 @@ async function run() {
     GITHUB_EVENT_PATH: eventPath,
     GITHUB_REPOSITORY: "owner/repo",
     GITHUB_REF: "refs/heads/main",
-    GITHUB_SHA: baseSha,
+    GITHUB_SHA: trustedSha,
     GITHUB_WORKSPACE: dir,
     GITHUB_API_URL: `http://127.0.0.1:${apiPort}`,
     GITHUB_OUTPUT: outputs,
@@ -245,8 +293,9 @@ async function run() {
     INPUT_SEVERITY_THRESHOLD: "low",
     INPUT_PROXY_UPSTREAM: `http://127.0.0.1:${upstreamPort}`,
     INPUT_TIMEOUT_SECONDS: "120",
-    OPENCODE_BIN: fake,
+    INPUT_PROMPT_FILE: ".github/review-prompt.md",
   });
+  delete process.env.OPENCODE_BIN;
 
   try {
     const code = await main();
@@ -282,6 +331,29 @@ async function run() {
     failures.push("the upstream saw a call without the real key");
   if (fs.existsSync(pwned))
     failures.push("a planted git hook or fsmonitor ran");
+  try {
+    const leaked = JSON.parse(fs.readFileSync(leakPath, "utf8"));
+    const status = await fetch(`${leaked.url}/chat/completions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${leaked.token}` },
+      body: "{}",
+    })
+      .then((response) => response.status)
+      .catch(() => "closed");
+    if (status !== "closed")
+      failures.push(`the proxy still answers after the step (${status})`);
+  } catch (error) {
+    failures.push(
+      `no leaked proxy data to test: ${error instanceof Error ? error.message : error}`,
+    );
+  } finally {
+    execFileSync("sudo", ["-n", "rm", "-f", leakPath]);
+  }
+  const optLeft = fs
+    .readdirSync("/opt")
+    .filter((name) => name.startsWith("opencode-pr-review-cli-"));
+  if (optLeft.length > 0)
+    failures.push(`CLI copy left in /opt: ${optLeft.join(", ")}`);
   try {
     const left = execFileSync("pgrep", ["-u", "agentrun"], {
       encoding: "utf8",

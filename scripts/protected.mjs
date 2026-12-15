@@ -61,12 +61,19 @@ export function protectedTarget(event, env, options = {}) {
       );
     }
     const actor = env.GITHUB_ACTOR_ID ?? "";
+    // A re-run keeps the first actor. Trust the id only when the person who
+    // started this attempt is that same actor.
+    const sameActor =
+      !env.GITHUB_TRIGGERING_ACTOR ||
+      env.GITHUB_TRIGGERING_ACTOR === env.GITHUB_ACTOR;
     return {
       prNumber: options.prNumber,
       expectedHeadSha: options.expectedHeadSha || undefined,
       dispatch: true,
       forkAllowed:
-        Boolean(actor) && (options.allowedDispatchers ?? []).includes(actor),
+        Boolean(actor) &&
+        sameActor &&
+        (options.allowedDispatchers ?? []).includes(actor),
       trustedSha,
     };
   }
@@ -210,21 +217,77 @@ export function ensureUser(user) {
       `run-as-user must not be root or the runner user (${current})`,
     );
   }
+  let uid;
   try {
-    execFileSync("id", ["-u", user], { stdio: "ignore" });
-    return;
+    uid = Number(run("id", ["-u", user]).trim());
   } catch {
-    // Not there yet.
+    sudo(["useradd", "--create-home", "--shell", "/bin/bash", user]);
+    uid = Number(run("id", ["-u", user]).trim());
   }
-  sudo(["useradd", "--create-home", "--shell", "/bin/bash", user]);
+  const groups = run("id", ["-nG", user]).trim().split(/\s+/).filter(Boolean);
+  const reason = privilegedReason({ uid, groups });
+  if (reason) {
+    throw new ProtectedModeError(`run-as-user ${user} is refused: ${reason}`);
+  }
+  if (sudo(["-l", "-U", user], { allowFail: true }).includes("NOPASSWD")) {
+    throw new ProtectedModeError(
+      `run-as-user ${user} is refused: it has passwordless sudo rules`,
+    );
+  }
+}
+
+/** Groups that give a user root or host access. */
+const PRIVILEGED_GROUPS = new Set([
+  "root",
+  "sudo",
+  "admin",
+  "wheel",
+  "adm",
+  "docker",
+  "lxd",
+  "disk",
+  "systemd-journal",
+]);
+
+/**
+ * An existing user may run the model only when it is a plain, unprivileged
+ * account.
+ * @param {{uid: number, groups: string[]}} user
+ * @returns {string | undefined} why the user is refused
+ */
+export function privilegedReason(user) {
+  if (!Number.isInteger(user.uid) || user.uid < 1000 || user.uid === 65534) {
+    return `uid ${user.uid} is a system account`;
+  }
+  const bad = user.groups.filter((group) => PRIVILEGED_GROUPS.has(group));
+  if (bad.length > 0) return `it is in the group ${bad.join(", ")}`;
+  return undefined;
 }
 
 /**
- * Kill every process of the agent user. Safe to call more than once.
+ * @param {number} milliseconds
+ */
+function pause(milliseconds) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds);
+}
+
+/**
+ * Kill every process of the agent user, also one that keeps forking: stop
+ * them all, then kill, until none is left. Safe to call more than once.
  * @param {string} user
  */
 export function killUser(user) {
-  sudo(["pkill", "-KILL", "-u", user], { allowFail: true });
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    sudo(["pkill", "-STOP", "-u", user], { allowFail: true });
+    sudo(["pkill", "-KILL", "-u", user], { allowFail: true });
+    pause(100);
+    try {
+      execFileSync("pgrep", ["-u", user], { stdio: "ignore" });
+    } catch {
+      return; // pgrep exits 1: no process is left.
+    }
+  }
+  throw new ProtectedModeError(`could not stop every process of ${user}`);
 }
 
 /**
@@ -234,9 +297,24 @@ export function killUser(user) {
  * @param {{source: string, user: string, allowShell: boolean}} options
  */
 export function createAgentSandbox(options) {
+  // The root stays owned by the runner user (mode 711): the agent can enter
+  // its directories but cannot rename or replace them, so cleanup finds them.
   const root = fs.mkdtempSync(
     path.join(os.tmpdir(), "opencode-pr-review-agent-"),
   );
+  try {
+    return fillAgentSandbox(root, options);
+  } catch (error) {
+    removeAgentSandbox(root);
+    throw error;
+  }
+}
+
+/**
+ * @param {string} root
+ * @param {{source: string, user: string, allowShell: boolean}} options
+ */
+function fillAgentSandbox(root, options) {
   const dirs = {
     root,
     workspace: path.join(root, "workspace"),
@@ -260,8 +338,12 @@ export function createAgentSandbox(options) {
     sanitizeWorkspace({ source: options.source, destination: dirs.workspace });
   }
 
-  sudo(["chown", "-R", `${options.user}:`, root]);
-  sudo(["chmod", "700", root]);
+  const children = Object.entries(dirs)
+    .filter(([name]) => name !== "root")
+    .map(([, directory]) => directory);
+  sudo(["chown", "-R", `${options.user}:`, ...children]);
+  sudo(["chmod", "700", ...children]);
+  fs.chmodSync(root, 0o711);
   return dirs;
 }
 
@@ -278,13 +360,16 @@ export function shareCli(bin, options) {
   if (!options.copy) return { bin, cleanup: () => {} };
   const prefix = path.resolve(path.dirname(bin), "..");
   const target = `/opt/opencode-pr-review-cli-${randomBytes(6).toString("hex")}`;
-  sudo(["cp", "-a", prefix, target]);
-  sudo(["chown", "-R", "root:root", target]);
-  sudo(["chmod", "-R", "a+rX,go-w", target]);
-  return {
-    bin: path.join(target, path.relative(prefix, bin)),
-    cleanup: () => sudo(["rm", "-rf", target], { allowFail: true }),
-  };
+  const cleanup = () => sudo(["rm", "-rf", target], { allowFail: true });
+  try {
+    sudo(["cp", "-a", prefix, target]);
+    sudo(["chown", "-R", "root:root", target]);
+    sudo(["chmod", "-R", "a+rX,go-w", target]);
+  } catch (error) {
+    cleanup();
+    throw error;
+  }
+  return { bin: path.join(target, path.relative(prefix, bin)), cleanup };
 }
 
 /**
@@ -351,4 +436,7 @@ export function runSetupCommand(options) {
  */
 export function removeAgentSandbox(root) {
   sudo(["rm", "-rf", root], { allowFail: true });
+  if (fs.existsSync(root)) {
+    throw new ProtectedModeError(`could not delete the agent copy ${root}`);
+  }
 }
