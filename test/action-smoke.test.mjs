@@ -266,7 +266,9 @@ test("post none writes the findings file and posts nothing", async () => {
   const outputPath = path.join(tempDir("opencode-pr-review-output-"), "out");
   fs.writeFileSync(outputPath, "");
   const runnerTemp = tempDir("opencode-pr-review-temp-");
+  const summaryPath = path.join(runnerTemp, "summary.md");
   Object.assign(process.env, {
+    GITHUB_STEP_SUMMARY: summaryPath,
     GITHUB_EVENT_NAME: "pull_request",
     GITHUB_REPOSITORY: "owner/repo",
     GITHUB_EVENT_PATH: pullEvent(headSha, baseSha),
@@ -311,6 +313,45 @@ test("post none writes the findings file and posts nothing", async () => {
     { reviewer: "security", path: "f.js", line: 2, proven: false },
   );
   assert.equal(JSON.stringify(record).includes("oc_test_key"), false);
+  const summary = fs.readFileSync(summaryPath, "utf8");
+  assert.match(summary, /## OpenCode review: security/);
+  assert.match(summary, /1 high\. See inline comments\./);
+});
+
+test("a skip record names the PR and the SHAs", async () => {
+  const { dir, baseSha, headSha } = makeRepo();
+  const github = await fakeGitHub(headSha, []);
+  const outputPath = path.join(tempDir("opencode-pr-review-output-"), "out");
+  fs.writeFileSync(outputPath, "");
+  Object.assign(process.env, {
+    GITHUB_EVENT_NAME: "pull_request",
+    GITHUB_REPOSITORY: "owner/repo",
+    GITHUB_EVENT_PATH: pullEvent(headSha, baseSha),
+    GITHUB_WORKSPACE: dir,
+    GITHUB_API_URL: github.url,
+    GITHUB_OUTPUT: outputPath,
+    RUNNER_TEMP: tempDir("opencode-pr-review-temp-"),
+    INPUT_OPENCODE_API_KEY: "oc_test_key",
+    INPUT_GITHUB_TOKEN: "gh_test_token",
+    INPUT_SINCE_SHA: headSha,
+    INPUT_POST: "none",
+    OPENCODE_BIN: fakeOpencode(),
+  });
+  try {
+    assert.equal(await main(), 0);
+  } finally {
+    await github.close();
+  }
+  const output = fs.readFileSync(outputPath, "utf8");
+  assert.match(output, /skipped=true/);
+  const record = JSON.parse(
+    fs.readFileSync(/findings_file=(.*)/.exec(output)[1], "utf8"),
+  );
+  assert.equal(record.skipped, true);
+  assert.equal(record.pullNumber, 1);
+  assert.equal(record.headSha, headSha);
+  assert.equal(record.baseSha, baseSha);
+  assert.equal(record.sinceSha, headSha);
 });
 
 test("since-sha reviews only the new commits", async () => {

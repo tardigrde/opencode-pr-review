@@ -56,8 +56,19 @@ function setUsageOutputs(usage, durationSeconds = 0) {
   setOutput("duration_seconds", durationSeconds);
 }
 
-/** @type {{reviewerId: string, model: string}} */
-const runInfo = { reviewerId: "default", model: "" };
+/** What is known about the run so far; a skip record uses it. */
+const runInfo = {
+  reviewerId: "default",
+  model: "",
+  /** @type {number | null} */
+  pullNumber: null,
+  /** @type {string | null} */
+  headSha: null,
+  /** @type {string | null} */
+  baseSha: null,
+  /** @type {string | null} */
+  sinceSha: null,
+};
 
 /**
  * @param {string} reviewerId
@@ -93,6 +104,10 @@ function skip(reason) {
       version: 1,
       reviewer: runInfo.reviewerId,
       model: runInfo.model || null,
+      pullNumber: runInfo.pullNumber,
+      headSha: runInfo.headSha,
+      baseSha: runInfo.baseSha,
+      sinceSha: runInfo.sinceSha,
       skipped: true,
       reason,
       findings: [],
@@ -190,6 +205,10 @@ export async function main() {
   const headSha = pr.head.sha;
   const baseSha = pr.base.sha;
   const pullNumber = pr.number;
+  runInfo.pullNumber = Number.isInteger(pullNumber) ? pullNumber : null;
+  runInfo.headSha = headSha ?? null;
+  runInfo.baseSha = baseSha ?? null;
+  runInfo.sinceSha = inputs.sinceSha || null;
 
   if (!process.env.GITHUB_REPOSITORY)
     throw new Error("GITHUB_REPOSITORY is not set");
@@ -494,6 +513,8 @@ async function deliver(context, review) {
   writeFindingsFile(inputs.reviewerId, serialized);
 
   if (inputs.post === "none") {
+    // Nothing is posted, so the job summary carries the review.
+    writeStepSummary(body);
     return finish(
       { skipped: false, notPosted: true, findings: findings.length },
       review.omitted,
