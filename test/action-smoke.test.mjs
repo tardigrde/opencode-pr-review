@@ -204,3 +204,148 @@ test("action smoke test posts one inline finding", async () => {
   assert.match(output, /review_id=42/);
   assert.match(output, /posted=true/);
 });
+
+async function fakeGitHub(headSha, files) {
+  const state = { posted: undefined };
+  const server = http.createServer((request, response) => {
+    const url = new URL(request.url, "http://localhost");
+    response.setHeader("content-type", "application/json");
+    if (url.pathname === "/user") {
+      response.end(JSON.stringify({ login: "github-actions[bot]" }));
+    } else if (url.pathname === "/repos/owner/repo/pulls/1") {
+      response.end(JSON.stringify({ head: { sha: headSha } }));
+    } else if (url.pathname === "/repos/owner/repo/pulls/1/files") {
+      response.end(JSON.stringify(files));
+    } else if (
+      url.pathname === "/repos/owner/repo/pulls/1/reviews" &&
+      request.method === "GET"
+    ) {
+      response.end("[]");
+    } else if (url.pathname === "/repos/owner/repo/pulls/1/reviews") {
+      let body = "";
+      request.on("data", (chunk) => {
+        body += chunk;
+      });
+      request.on("end", () => {
+        state.posted = JSON.parse(body);
+        response.end(JSON.stringify({ id: 43 }));
+      });
+    } else {
+      response.statusCode = 404;
+      response.end("{}");
+    }
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  state.url = `http://127.0.0.1:${server.address().port}`;
+  state.close = () => new Promise((resolve) => server.close(resolve));
+  return state;
+}
+
+function pullEvent(headSha, baseSha) {
+  const eventPath = path.join(tempDir("opencode-pr-review-event-"), "e.json");
+  fs.writeFileSync(
+    eventPath,
+    JSON.stringify({
+      pull_request: {
+        number: 1,
+        draft: false,
+        user: { type: "User" },
+        head: { sha: headSha, repo: { full_name: "owner/repo" } },
+        base: { sha: baseSha },
+      },
+    }),
+  );
+  return eventPath;
+}
+
+test("post none writes the findings file and posts nothing", async () => {
+  const { dir, baseSha, headSha } = makeRepo();
+  const github = await fakeGitHub(headSha, [
+    { filename: "f.js", patch: "@@ -1,0 +2 @@\n+bug();" },
+  ]);
+  const outputPath = path.join(tempDir("opencode-pr-review-output-"), "out");
+  fs.writeFileSync(outputPath, "");
+  const runnerTemp = tempDir("opencode-pr-review-temp-");
+  Object.assign(process.env, {
+    GITHUB_EVENT_NAME: "pull_request",
+    GITHUB_REPOSITORY: "owner/repo",
+    GITHUB_EVENT_PATH: pullEvent(headSha, baseSha),
+    GITHUB_WORKSPACE: dir,
+    GITHUB_API_URL: github.url,
+    GITHUB_OUTPUT: outputPath,
+    RUNNER_TEMP: runnerTemp,
+    INPUT_OPENCODE_API_KEY: "oc_test_key",
+    INPUT_GITHUB_TOKEN: "gh_test_token",
+    INPUT_REVIEWER_ID: "security",
+    INPUT_FOCUS: "security",
+    INPUT_POST: "none",
+    OPENCODE_BIN: fakeOpencode(),
+  });
+  try {
+    assert.equal(await main(), 0);
+  } finally {
+    await github.close();
+  }
+  assert.equal(github.posted, undefined);
+  const output = fs.readFileSync(outputPath, "utf8");
+  assert.match(output, /posted=false/);
+  assert.match(output, /findings=1/);
+  assert.match(output, /model=opencode-go\/deepseek-v4.1-flash/);
+  assert.match(output, /duration_seconds=\d+/);
+  const file = /findings_file=(.*)/.exec(output)[1];
+  assert.equal(
+    file,
+    path.join(runnerTemp, "opencode-pr-review", "findings-security.json"),
+  );
+  const record = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.equal(record.reviewer, "security");
+  assert.equal(record.headSha, headSha);
+  assert.equal(record.findings.length, 1);
+  assert.deepEqual(
+    {
+      reviewer: record.findings[0].reviewer,
+      path: record.findings[0].path,
+      line: record.findings[0].line,
+      proven: record.findings[0].proven,
+    },
+    { reviewer: "security", path: "f.js", line: 2, proven: false },
+  );
+  assert.equal(JSON.stringify(record).includes("oc_test_key"), false);
+});
+
+test("since-sha reviews only the new commits", async () => {
+  const { dir, baseSha, headSha: firstHead } = makeRepo();
+  fs.writeFileSync(path.join(dir, "g.js"), "later();\n");
+  git(dir, ["add", "-A"]);
+  git(dir, ["commit", "-qm", "second"]);
+  const headSha = git(dir, ["rev-parse", "HEAD"]).trim();
+  const github = await fakeGitHub(headSha, [
+    { filename: "f.js", patch: "@@ -1,0 +2 @@\n+bug();" },
+    { filename: "g.js", patch: "@@ -0,0 +1 @@\n+later();" },
+  ]);
+  const outputPath = path.join(tempDir("opencode-pr-review-output-"), "out");
+  fs.writeFileSync(outputPath, "");
+  Object.assign(process.env, {
+    GITHUB_EVENT_NAME: "pull_request",
+    GITHUB_REPOSITORY: "owner/repo",
+    GITHUB_EVENT_PATH: pullEvent(headSha, baseSha),
+    GITHUB_WORKSPACE: dir,
+    GITHUB_API_URL: github.url,
+    GITHUB_OUTPUT: outputPath,
+    RUNNER_TEMP: tempDir("opencode-pr-review-temp-"),
+    INPUT_OPENCODE_API_KEY: "oc_test_key",
+    INPUT_GITHUB_TOKEN: "gh_test_token",
+    INPUT_SINCE_SHA: firstHead,
+    OPENCODE_BIN: fakeOpencode(),
+  });
+  try {
+    assert.equal(await main(), 0);
+  } finally {
+    await github.close();
+  }
+  // The fake model reports f.js:2, which is older than since-sha: it is dropped.
+  assert.ok(github.posted);
+  assert.equal(github.posted.comments.length, 0);
+  assert.match(github.posted.body, /Incremental review of changes since/);
+  assert.match(github.posted.body, /1 finding omitted \(1 invalid anchor\)/);
+});

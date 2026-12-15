@@ -2,6 +2,7 @@ name: test
 
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:
@@ -23,8 +24,11 @@ jobs:
       - name: Install
         run: npm ci --ignore-scripts
 
-      - name: Unit and smoke tests
-        run: npm test
+      - name: Unit and smoke tests (with a coverage report)
+        run: npm run test:coverage
+
+      - name: Type check
+        run: npm run typecheck
 
       - name: Lint
         run: npm run lint

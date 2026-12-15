@@ -83,7 +83,7 @@ export function unquoteGitPath(raw) {
 
 /**
  * @param {string} text
- * @param {string} filePath
+ * @param {string} _filePath
  * @returns {Set<number>}
  */
 export function parsePatch(text, _filePath) {
@@ -303,6 +303,21 @@ export function validateRepo(options) {
     git(["merge-base", baseSha, headSha], workspace);
   } catch {
     throw new DiffError(`No merge base between ${baseSha} and ${headSha}`);
+  }
+}
+
+/**
+ * @param {string} workspace
+ * @param {string} ancestor
+ * @param {string} head
+ * @returns {boolean}
+ */
+export function isAncestor(workspace, ancestor, head) {
+  try {
+    git(["merge-base", "--is-ancestor", ancestor, head], workspace);
+    return true;
+  } catch {
+    return false;
   }
 }
 

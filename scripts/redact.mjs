@@ -9,6 +9,13 @@ export function registerSecret(value) {
 }
 
 /**
+ * @returns {string[]}
+ */
+export function secretValues() {
+  return [...secrets];
+}
+
+/**
  * Replace every registered secret in a string.
  * @param {unknown} value
  * @returns {string}

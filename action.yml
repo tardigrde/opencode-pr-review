@@ -53,6 +53,22 @@ inputs:
     description: Exact OpenCode CLI version
     required: false
     default: "2.3.2"
+  reviewer-id:
+    description: Reviewer name. Markers, duplicate checks, and force work per id, so parallel reviewers do not skip each other
+    required: false
+    default: default
+  focus:
+    description: Extra focus for this reviewer, appended to the prompt
+    required: false
+    default: ""
+  post:
+    description: review posts a GitHub review; none writes only the findings file and the job summary
+    required: false
+    default: review
+  since-sha:
+    description: Review only the commits after this SHA. Falls back to a full review if it is not an ancestor of the head
+    required: false
+    default: ""
 
 outputs:
   findings:
@@ -76,6 +92,15 @@ outputs:
   output-tokens:
     description: Output tokens used by the model run, or 0 when the run was skipped
     value: ${{ steps.review.outputs.output_tokens }}
+  duration-seconds:
+    description: Seconds the model run took, or 0 when the run was skipped
+    value: ${{ steps.review.outputs.duration_seconds }}
+  model:
+    description: The model used
+    value: ${{ steps.review.outputs.model }}
+  findings-file:
+    description: Path of a JSON file with every validated finding of this reviewer
+    value: ${{ steps.review.outputs.findings_file }}
 
 runs:
   using: composite
@@ -118,4 +143,8 @@ runs:
         INPUT_DRY_RUN: ${{ inputs.dry-run }}
         INPUT_FORCE: ${{ inputs.force }}
         INPUT_OPENCODE_VERSION: ${{ inputs.opencode-version }}
+        INPUT_REVIEWER_ID: ${{ inputs.reviewer-id }}
+        INPUT_FOCUS: ${{ inputs.focus }}
+        INPUT_POST: ${{ inputs.post }}
+        INPUT_SINCE_SHA: ${{ inputs.since-sha }}
       run: node "$GITHUB_ACTION_PATH/scripts/main.mjs"
