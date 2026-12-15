@@ -5,12 +5,24 @@ export class DiffError extends Error {}
 export class DiffTooLargeError extends DiffError {}
 
 /**
+ * Every git call of the action turns off repository-controlled code paths.
+ * The action never runs git in the agent's workspace; these flags are the
+ * second layer.
+ */
+export const GIT_SAFETY = [
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "core.hooksPath=/dev/null",
+];
+
+/**
  * @param {string[]} args
  * @param {string} cwd
  * @returns {string}
  */
 function git(args, cwd) {
-  return execFileSync("git", ["-C", cwd, ...args], {
+  return execFileSync("git", [...GIT_SAFETY, "-C", cwd, ...args], {
     encoding: "utf8",
     maxBuffer: 20 * 1024 * 1024,
   });
@@ -220,6 +232,7 @@ export function parseGitHubFiles(files) {
 export async function collectDiff(options) {
   const { workspace, baseSha, headSha, maxBytes } = options;
   const args = [
+    ...GIT_SAFETY,
     "-c",
     "core.quotepath=true",
     "-c",
@@ -338,6 +351,61 @@ export function checkGitCredentials(workspace) {
     throw new DiffError(
       "The checkout contains an HTTP credential in .git/config",
     );
+}
+
+/**
+ * Read the checkout's own git config (not global or system config).
+ * @param {string} workspace
+ * @returns {string[]} "key value" lines
+ */
+function localConfig(workspace) {
+  try {
+    return git(["config", "--local", "--list"], workspace)
+      .split("\n")
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Credential forms that must not reach a copy the agent can read: a URL with
+ * user info, a credential helper, or an include of another config file.
+ * @param {string[]} lines "key=value" lines from git config --list
+ * @returns {string | undefined} the first offending key
+ */
+export function credentialConfigKey(lines) {
+  for (const line of lines) {
+    const [key, ...rest] = line.split("=");
+    const value = rest.join("=");
+    const lower = key.toLowerCase();
+    if (lower.startsWith("credential.")) return key;
+    if (lower === "include.path" || lower.startsWith("includeif.")) return key;
+    if (
+      (lower.startsWith("remote.") && lower.endsWith(".url")) ||
+      (lower.startsWith("url.") &&
+        (lower.endsWith(".insteadof") || lower.endsWith(".pushinsteadof")))
+    ) {
+      if (/^[a-z][a-z0-9+.-]*:\/\/[^/\s]*@/i.test(value)) return key;
+      if (lower.startsWith("url.") && /:\/\/[^/\s]*@/.test(key)) return key;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Protected mode with a shell copies the whole checkout, .git included.
+ * Refuse a checkout whose git config holds any credential form.
+ * @param {string} workspace
+ */
+export function checkCheckoutCredentials(workspace) {
+  checkGitCredentials(workspace);
+  const key = credentialConfigKey(localConfig(workspace));
+  if (key) {
+    throw new DiffError(
+      `The checkout's git config has a credential (${key}); use persist-credentials: false and a plain remote URL`,
+    );
+  }
 }
 
 /**

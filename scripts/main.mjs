@@ -11,6 +11,7 @@ import {
   secretValues,
 } from "./redact.mjs";
 import {
+  checkCheckoutCredentials,
   checkGitCredentials,
   collectDiff,
   DiffTooLargeError,
@@ -19,7 +20,23 @@ import {
   readBaseFile,
   validateRepo,
 } from "./collect-diff.mjs";
-import { createSandbox, cleanupSandbox } from "./sandbox.mjs";
+import {
+  buildOpenCodeConfig,
+  createSandbox,
+  cleanupSandbox,
+} from "./sandbox.mjs";
+import { startKeyProxy } from "./key-proxy.mjs";
+import {
+  createAgentSandbox,
+  ensureUser,
+  killUser,
+  preflight,
+  protectedPullSkipReason,
+  protectedTarget,
+  removeAgentSandbox,
+  runSetupCommand,
+  shareCli,
+} from "./protected.mjs";
 import { buildPrompt } from "./build-prompt.mjs";
 import { runOpencode } from "./run-opencode.mjs";
 import { extractJson, validateFindings } from "./parse-findings.mjs";
@@ -191,17 +208,71 @@ export async function main() {
   runInfo.model = process.env.INPUT_MODEL ?? "";
 
   const event = readEvent();
-  const skipReason = eventSkipReason(event, process.env);
-  if (skipReason) return skip(skipReason);
+  // Name the PR in an early skip record when the event already has it.
+  const eventPull = event?.pull_request;
+  if (Number.isInteger(eventPull?.number))
+    runInfo.pullNumber = eventPull.number;
+  if (typeof eventPull?.head?.sha === "string")
+    runInfo.headSha = eventPull.head.sha;
+  if (typeof eventPull?.base?.sha === "string")
+    runInfo.baseSha = eventPull.base.sha;
+  const rawSince = process.env.INPUT_SINCE_SHA;
+  if (rawSince && /^[0-9a-f]{40}$/.test(rawSince)) runInfo.sinceSha = rawSince;
+
+  // Validate the mode first, so a typo cannot fall back to a green skip.
+  const rawMode = process.env.INPUT_MODE ?? "";
+  if (rawMode && rawMode !== "direct" && rawMode !== "protected") {
+    throw new Error("mode must be direct or protected");
+  }
+  const protectedMode = rawMode === "protected";
+  if (!protectedMode) {
+    // Direct mode skips a fork before it even reads the key.
+    const skipReason = eventSkipReason(event, process.env);
+    if (skipReason) return skip(skipReason);
+  }
 
   const inputs = readInputs();
   runInfo.reviewerId = inputs.reviewerId;
   runInfo.model = inputs.model;
   registerSecret(inputs.apiKey);
   registerSecret(inputs.githubToken);
+  registerSecret(inputs.apiToken);
 
-  const pr = event.pull_request;
   const workspace = process.env.GITHUB_WORKSPACE ?? process.cwd();
+  if (!process.env.GITHUB_REPOSITORY)
+    throw new Error("GITHUB_REPOSITORY is not set");
+
+  const client = new GitHubClient({
+    token: inputs.githubToken,
+    repository: process.env.GITHUB_REPOSITORY,
+    apiUrl: process.env.GITHUB_API_URL,
+  });
+
+  let pr;
+  /** The commit that trusted files (the prompt file) are read from. */
+  let trustedSha;
+  if (protectedMode) {
+    const target = protectedTarget(event, process.env, {
+      prNumber: inputs.prNumber,
+      expectedHeadSha: inputs.expectedHeadSha,
+      allowedDispatchers: inputs.allowedDispatchers,
+    });
+    if (target.prNumber) runInfo.pullNumber = target.prNumber;
+    if (target.expectedHeadSha) runInfo.headSha = target.expectedHeadSha;
+    if (target.skip) return skip(target.skip);
+    const pull = await client.getPull(/** @type {number} */ (target.prNumber));
+    if (typeof pull?.head?.sha === "string") runInfo.headSha = pull.head.sha;
+    if (typeof pull?.base?.sha === "string") runInfo.baseSha = pull.base.sha;
+    const reason = protectedPullSkipReason(pull, target);
+    if (reason) return skip(reason);
+    pr = pull;
+    // A writer can create any base branch: read trusted files from the
+    // default branch commit of this run, never from the PR base.
+    trustedSha = target.trustedSha;
+  } else {
+    pr = event.pull_request;
+    trustedSha = pr.base.sha;
+  }
   const headSha = pr.head.sha;
   const baseSha = pr.base.sha;
   const pullNumber = pr.number;
@@ -210,11 +281,21 @@ export async function main() {
   runInfo.baseSha = baseSha ?? null;
   runInfo.sinceSha = inputs.sinceSha || null;
 
-  if (!process.env.GITHUB_REPOSITORY)
-    throw new Error("GITHUB_REPOSITORY is not set");
-
-  validateRepo({ workspace, baseSha, headSha });
-  checkGitCredentials(workspace);
+  try {
+    validateRepo({ workspace, baseSha, headSha });
+  } catch (error) {
+    // A push between the checkout and the API call: a newer run reviews it.
+    if (
+      protectedMode &&
+      error instanceof Error &&
+      error.message.startsWith("Checked-out HEAD")
+    ) {
+      return skip(error.message);
+    }
+    throw error;
+  }
+  if (protectedMode && inputs.allowShell) checkCheckoutCredentials(workspace);
+  else checkGitCredentials(workspace);
 
   let local;
   try {
@@ -228,12 +309,6 @@ export async function main() {
     if (error instanceof DiffTooLargeError) return skip(error.message);
     throw error;
   }
-
-  const client = new GitHubClient({
-    token: inputs.githubToken,
-    repository: process.env.GITHUB_REPOSITORY,
-    apiUrl: process.env.GITHUB_API_URL,
-  });
 
   const pull = await client.getPull(pullNumber);
   if (pull?.head?.sha !== headSha) {
@@ -343,7 +418,7 @@ export async function main() {
 
   let customPrompt;
   if (inputs.promptFile) {
-    customPrompt = readBaseFile(workspace, baseSha, inputs.promptFile);
+    customPrompt = readBaseFile(workspace, trustedSha, inputs.promptFile);
   } else if (inputs.prompt) {
     customPrompt = inputs.prompt;
   } else {
@@ -362,35 +437,21 @@ export async function main() {
     sinceSha,
   });
 
-  const sandbox = createSandbox({ workspace, model: inputs.model });
   let modelText;
   let usage = emptyUsage();
   const startedAt = Date.now();
-  try {
-    const bin =
-      process.env.OPENCODE_BIN ??
-      path.join(
-        process.env.RUNNER_TEMP ?? os.tmpdir(),
-        "opencode-cli",
-        "bin",
-        "opencode",
-      );
-    ({ text: modelText, usage } = await runOpencode({
-      bin,
-      model: inputs.model,
+  if (protectedMode) {
+    ({ text: modelText, usage } = await runProtected({
+      inputs,
+      workspace,
       prompt,
-      configContent: sandbox.configContent,
-      apiKey: inputs.apiKey,
-      runDir: sandbox.run,
-      home: sandbox.home,
-      config: sandbox.config,
-      data: sandbox.data,
-      cache: sandbox.cache,
-      configDir: sandbox.configDir,
-      timeoutSeconds: inputs.timeoutSeconds,
     }));
-  } finally {
-    cleanupSandbox(sandbox.root);
+  } else {
+    ({ text: modelText, usage } = await runDirect({
+      inputs,
+      workspace,
+      prompt,
+    }));
   }
 
   const durationSeconds = Math.round((Date.now() - startedAt) / 1000);
@@ -414,6 +475,113 @@ export async function main() {
     usage,
     durationSeconds,
   });
+}
+
+/**
+ * @returns {string}
+ */
+function opencodeBin() {
+  return (
+    process.env.OPENCODE_BIN ??
+    path.join(
+      process.env.RUNNER_TEMP ?? os.tmpdir(),
+      "opencode-cli",
+      "bin",
+      "opencode",
+    )
+  );
+}
+
+/**
+ * Direct mode: the model process gets the key and a read-only sandbox.
+ * @param {{inputs: ReturnType<typeof readInputs>, workspace: string, prompt: string}} options
+ */
+async function runDirect({ inputs, workspace, prompt }) {
+  const sandbox = createSandbox({ workspace, model: inputs.model });
+  try {
+    return await runOpencode({
+      bin: opencodeBin(),
+      model: inputs.model,
+      prompt,
+      configContent: sandbox.configContent,
+      apiKey: inputs.apiKey,
+      runDir: sandbox.run,
+      home: sandbox.home,
+      config: sandbox.config,
+      data: sandbox.data,
+      cache: sandbox.cache,
+      configDir: sandbox.configDir,
+      timeoutSeconds: inputs.timeoutSeconds,
+    });
+  } finally {
+    cleanupSandbox(sandbox.root);
+  }
+}
+
+/**
+ * Protected mode: the model process runs as another unix user, in its own
+ * copy of the PR, and reaches the model only through the key proxy.
+ * @param {{inputs: ReturnType<typeof readInputs>, workspace: string, prompt: string}} options
+ */
+async function runProtected({ inputs, workspace, prompt }) {
+  const user = inputs.runAsUser;
+  preflight();
+  ensureUser(user);
+  killUser(user);
+  /** @type {ReturnType<typeof createAgentSandbox> | undefined} */
+  let sandbox;
+  /** @type {{bin: string, cleanup: () => void} | undefined} */
+  let cli;
+  /** @type {{baseUrl: string, token: string, close: () => Promise<void>} | undefined} */
+  let proxy;
+  try {
+    sandbox = createAgentSandbox({
+      source: workspace,
+      user,
+      allowShell: inputs.allowShell,
+    });
+    cli = shareCli(opencodeBin(), { copy: !process.env.OPENCODE_BIN });
+    // Before the proxy starts: setup code cannot reach the model.
+    if (inputs.setupCommand) {
+      runSetupCommand({ user, sandbox, command: inputs.setupCommand });
+    }
+    let baseUrl = inputs.apiBaseUrl;
+    let token = inputs.apiToken;
+    if (!baseUrl) {
+      proxy = await startKeyProxy({
+        key: inputs.apiKey,
+        ...(inputs.proxyUpstream ? { upstream: inputs.proxyUpstream } : {}),
+      });
+      registerSecret(proxy.token);
+      baseUrl = proxy.baseUrl;
+      token = proxy.token;
+    }
+    return await runOpencode({
+      bin: cli.bin,
+      model: inputs.model,
+      prompt,
+      configContent: buildOpenCodeConfig({
+        workspace: sandbox.workspace,
+        model: inputs.model,
+        allowShell: inputs.allowShell,
+        provider: { baseUrl, apiKey: token },
+      }),
+      apiKey: token,
+      runDir: sandbox.workspace,
+      home: sandbox.home,
+      config: sandbox.config,
+      data: sandbox.data,
+      cache: sandbox.cache,
+      configDir: sandbox.configDir,
+      timeoutSeconds: inputs.timeoutSeconds,
+      runAs: user,
+    });
+  } finally {
+    await proxy?.close();
+    cli?.cleanup();
+    killUser(user);
+    if (sandbox) removeAgentSandbox(sandbox.root);
+  }
 }
 
 /**
@@ -469,6 +637,7 @@ async function deliver(context, review) {
     noAddedLines: review.noAddedLines,
     reviewerId: inputs.reviewerId,
     sinceSha: context.sinceSha,
+    posted: inputs.post === "review",
   });
 
   const record = {
@@ -509,6 +678,13 @@ async function deliver(context, review) {
         "A secret value appeared in rendered review text; refusing to post",
       );
     }
+  }
+  // The model run can be long: do not deliver findings for a moved head.
+  const latest = await context.client.getPull(context.pullNumber);
+  if (latest?.head?.sha !== headSha) {
+    return skip(
+      `head moved from ${headSha} to ${latest?.head?.sha ?? "unknown"}`,
+    );
   }
   writeFindingsFile(inputs.reviewerId, serialized);
 

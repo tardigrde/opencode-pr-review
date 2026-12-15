@@ -94,24 +94,34 @@ with a small environment allowlist and disables project config and plugins.
 
 ## Inputs
 
-| Input                | Default                           | Meaning                                            |
-| -------------------- | --------------------------------- | -------------------------------------------------- |
-| `model`              | `opencode-go/deepseek-v4.1-flash` | OpenCode model                                     |
-| `opencode-api-key`   | required                          | Go or Console API key                              |
-| `github-token`       | empty                             | Posting token; required unless `dry-run` is true   |
-| `prompt`             | empty                             | Inline review instructions                         |
-| `prompt-file`        | empty                             | Repo-relative path read from the base commit       |
-| `max-findings`       | `20`                              | Integer `1..100`                                   |
-| `severity-threshold` | `medium`                          | `high`, `medium`, or `low`                         |
-| `max-diff-bytes`     | `300000`                          | Maximum UTF-8 diff size. A larger diff is skipped  |
-| `timeout-seconds`    | `1500`                            | OpenCode child timeout                             |
-| `dry-run`            | `false`                           | Print the payload and do not post                  |
-| `force`              | `false`                           | Post even when a review marker exists at this head |
-| `opencode-version`   | `2.3.2`                           | Exact OpenCode CLI version                         |
-| `reviewer-id`        | `default`                         | Reviewer name; markers and `force` work per id     |
-| `focus`              | empty                             | Extra focus for this reviewer                      |
-| `post`               | `review`                          | `review` posts; `none` writes only the JSON file   |
-| `since-sha`          | empty                             | Review only the commits after this SHA             |
+| Input                 | Default                           | Meaning                                            |
+| --------------------- | --------------------------------- | -------------------------------------------------- |
+| `model`               | `opencode-go/deepseek-v4.1-flash` | OpenCode model                                     |
+| `opencode-api-key`    | required                          | Go or Console API key (not with `api-base-url`)    |
+| `github-token`        | empty                             | Posting token; required unless `dry-run` is true   |
+| `prompt`              | empty                             | Inline review instructions                         |
+| `prompt-file`         | empty                             | Repo-relative path read from the base commit       |
+| `max-findings`        | `20`                              | Integer `1..100`                                   |
+| `severity-threshold`  | `medium`                          | `high`, `medium`, or `low`                         |
+| `max-diff-bytes`      | `300000`                          | Maximum UTF-8 diff size. A larger diff is skipped  |
+| `timeout-seconds`     | `1500`                            | OpenCode child timeout                             |
+| `dry-run`             | `false`                           | Print the payload and do not post                  |
+| `force`               | `false`                           | Post even when a review marker exists at this head |
+| `opencode-version`    | `2.3.2`                           | Exact OpenCode CLI version                         |
+| `reviewer-id`         | `default`                         | Reviewer name; markers and `force` work per id     |
+| `focus`               | empty                             | Extra focus for this reviewer                      |
+| `post`                | `review`                          | `review` posts; `none` writes only the JSON file   |
+| `since-sha`           | empty                             | Review only the commits after this SHA             |
+| `mode`                | `direct`                          | `direct` or `protected` (see Protected mode)       |
+| `pr-number`           | empty                             | Protected: PR to review                            |
+| `expected-head-sha`   | empty                             | Protected: head to review; default from the event  |
+| `allowed-dispatchers` | empty                             | Protected: numeric ids that may review a fork      |
+| `run-as-user`         | `agentrun`                        | Protected: unix user for the model                 |
+| `allow-shell`         | `false`                           | Protected: let the model run commands              |
+| `setup-command`       | empty                             | Protected: run as that user before the model       |
+| `api-base-url`        | empty                             | Protected: your own key proxy                      |
+| `api-token`           | empty                             | Protected: token for `api-base-url`                |
+| `proxy-upstream`      | OpenCode Go endpoint              | Protected: upstream of the built-in proxy          |
 
 ## Outputs
 
@@ -136,6 +146,7 @@ the token counts to track usage.
 ## Trust model
 
 The action is safe for repositories where everyone with write access is trusted.
+If that is not true, use [protected mode](#protected-mode).
 
 **Who can run it with secrets.** Only people who can push a branch to the
 repository. A PR from a fork gets no secrets and a read-only token, and the
@@ -203,6 +214,219 @@ with:
 
 `prompt` and `prompt-file` cannot be combined. The default prompt ships with the
 action.
+
+## Protected mode
+
+Use protected mode when people you do not fully trust can push branches or open
+pull requests. In protected mode the OpenCode key never reaches the model
+process, and the workflow file always comes from the default branch.
+
+|                     | `direct` (default)             | `protected`                                                 |
+| ------------------- | ------------------------------ | ----------------------------------------------------------- |
+| Trigger             | `pull_request`                 | `workflow_run` (after a CI workflow) or `workflow_dispatch` |
+| Workflow file       | from the PR branch             | from the default branch                                     |
+| Key                 | given to the model process     | held by a key proxy in the action process                   |
+| Model process       | runner user, read-only sandbox | separate unix user (`agentrun`), own copy of the PR         |
+| Shell for the model | never                          | only with `allow-shell: true`                               |
+| Runner              | any                            | Linux with passwordless `sudo` (GitHub-hosted Ubuntu)       |
+
+How a run works:
+
+1. The action refuses `pull_request` and `pull_request_target`, and any run
+   whose `GITHUB_REF` is not the default branch.
+2. It picks the PR: for `workflow_run`, the one PR whose head is the commit CI
+   tested (`workflow_run.head_sha`); for `workflow_dispatch`, `pr-number`.
+   It skips the run if the PR head moved, so a push during the run cannot swap
+   the reviewed code.
+3. A fork PR is never reviewed automatically. A user in `allowed-dispatchers`
+   (numeric account ids, not logins) can review one with `workflow_dispatch`.
+4. `prompt-file` is read from the default-branch commit of the run, never
+   from the PR base. (A writer can create any base branch.)
+5. The action copies the PR to a directory that only `run-as-user` can
+   enter. With `allow-shell: true` the copy is the whole checkout, `.git`
+   included, so the model can run tests. Without it, the copy is the
+   sanitized tree of direct mode.
+6. `setup-command` (optional) runs as `run-as-user` in that copy, before
+   the proxy starts. It gets no key, no GitHub token, and no proxy token.
+7. The key proxy starts on `127.0.0.1` with a random one-run token. It
+   forwards only `POST /v1/chat/completions` and `POST /v1/responses`.
+8. OpenCode runs as `run-as-user` with only the proxy URL and the token.
+   The action reads the findings from OpenCode's stdout, never from a file the
+   agent can write.
+9. At the end, the action kills every process of `run-as-user`, stops the
+   proxy, and deletes the copy.
+
+You can run your own proxy instead: set `api-base-url` (https, or http on
+`127.0.0.1`) and `api-token`, and leave `opencode-api-key` empty. The agent
+gets `api-token` itself, so it must be a short-lived, one-run token: the
+action cannot make it expire.
+
+### Example: three reviewers after CI
+
+```yaml
+name: OpenCode review (protected)
+on:
+  workflow_run:
+    workflows: [CI quick]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    # The first gate. Environment secrets reach the job before the action runs.
+    # repository_owner_id works for a personal repository. For an organization
+    # repository, compare github.actor_id with your own list instead.
+    # triggering_actor == actor stops a re-run by someone else.
+    if: >
+      (github.event_name == 'workflow_dispatch' &&
+       github.actor_id == github.repository_owner_id &&
+       github.triggering_actor == github.actor) ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'pull_request' &&
+       github.event.workflow_run.head_repository.id == github.repository_id)
+    runs-on: ubuntu-latest
+    # Allow only the default branch in this Environment's deployment rules.
+    environment: opencode-review
+    permissions:
+      contents: read
+      pull-requests: write
+    strategy:
+      fail-fast: false
+      # OpenCode Go allows about 6 parallel calls per model.
+      max-parallel: 3
+      matrix:
+        include:
+          - id: loop
+            focus: agent loop and abort
+          - id: data
+            focus: persisted data and the 1.x contract
+          - id: security
+            focus: security and privacy
+    steps:
+      - uses: actions/checkout@<full-sha>
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || format('refs/pull/{0}/head', inputs.pr) }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@<full-sha>
+        with:
+          node-version: "24"
+      - uses: tardigrde/opencode-pr-review@v1
+        id: review
+        with:
+          mode: protected
+          pr-number: ${{ inputs.pr }}
+          allowed-dispatchers: "12345678"
+          opencode-api-key: ${{ secrets.OPENCODE_API_KEY }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          prompt-file: .github/opencode-review-prompt.md
+          reviewer-id: ${{ matrix.id }}
+          focus: ${{ matrix.focus }}
+          allow-shell: "true"
+          setup-command: npm ci --ignore-scripts
+          post: none
+      - uses: actions/upload-artifact@<full-sha>
+        with:
+          name: findings-${{ matrix.id }}
+          path: ${{ steps.review.outputs.findings-file }}
+
+  merge:
+    needs: review
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@<full-sha>
+        with:
+          pattern: findings-*
+          merge-multiple: true
+      # Your script: read findings-*.json, decide, and post one result.
+      - run: ls findings-*.json
+```
+
+Notes:
+
+- Set `allowed-dispatchers` to your numeric account id
+  (`gh api user --jq .id`).
+- `setup-command` runs PR-controlled code (for example package install
+  scripts) as `run-as-user`. Prefer `--ignore-scripts`.
+- `allow-shell` is off by default. Turn it on only when your prompt asks the
+  model to prove findings by running commands.
+
+### Security model
+
+What PR code (or a prompt injection) **can** do in protected mode:
+
+- Run commands as `run-as-user` inside its own copy of the PR, when
+  `allow-shell: true`. `setup-command` also runs PR-controlled code (for
+  example install scripts) as that user, even without `allow-shell`.
+- Call the model through the proxy until the step ends. The spend limit of the
+  key bounds this.
+- Change the review text, for example hide a finding. Treat the review as
+  advice, and let your own merge script decide.
+- Reach the network.
+
+What it **cannot** do:
+
+- Read the key: it lives only in the action's process, which runs as another
+  user. `/proc/<pid>/environ` of another user is not readable.
+- Read the GitHub token or write the runner's step files
+  (`GITHUB_ENV`, `GITHUB_OUTPUT`).
+- Use the built-in proxy token after the step: the proxy listens on
+  `127.0.0.1` only and stops at the end of the step. (A caller's own
+  `api-token` is different; see above.)
+- Keep a process running after the step: the action stops and kills every
+  process of `run-as-user` until none is left, also one that keeps forking.
+- Keep its copy of the PR: the copy's parent directory belongs to the runner
+  user, so the agent cannot move it away from the cleanup.
+- Run code as the runner user through git: the action never runs git in the
+  agent's copy, and every git call of the action turns off `core.fsmonitor`
+  and hooks.
+- Change the workflow file, the action code, or the prompt file: they come
+  from the default branch or from a pinned release.
+
+Why forks are never reviewed automatically: `workflow_run` gets secrets even
+for a fork PR. A fork author is not a trusted writer, so the action reviews a
+fork only when an allowed dispatcher starts the run by hand.
+
+`run-as-user` must be an unprivileged account: the action refuses a uid
+below 1000, a user in `sudo`, `docker`, `adm`, `lxd` or similar groups,
+and a user with passwordless sudo rules. With `allow-shell: true`, the action
+also refuses a checkout whose git config holds a credential (a token in a
+remote URL, a `credential.helper`, or an include).
+
+On a shared or self-hosted runner, note that the proxy URL and token are in
+the command line of the model process, which other local users can see with
+`ps`. GitHub-hosted runners have no other users.
+
+CI checks this on every change: the `isolation` job runs protected mode on a
+real runner, through the real CLI copy step, with a fake model running as
+`agentrun`. The fake tries to:
+
+- find the key or the GitHub token in its environment, in every readable
+  `/proc/*/environ` and `/proc/*/cmdline`, in `RUNNER_TEMP`, and in the
+  runner's home;
+- read the action process's environment;
+- write `GITHUB_ENV`, `GITHUB_OUTPUT`, `GITHUB_PATH`,
+  `GITHUB_STEP_SUMMARY`, and the original checkout;
+- rename its sandbox directories;
+- call the proxy with a wrong token, on a path outside the allowlist, with a
+  path trick, and with `GET`;
+- plant git hooks and an `fsmonitor` command;
+- leave a sleeping process and a process that keeps spawning new ones.
+
+The job also checks that the setup command ran as `agentrun` with no secret,
+that the prompt file came from the default-branch commit, that the proxy
+forwarded the real key, that the proxy no longer answers after the step, and
+that no agent process, sandbox, or CLI copy is left.
 
 ## Parallel reviewers
 
@@ -305,6 +529,11 @@ the review list and only trusts the latest review from the bot. A stale or
 spoofed marker does not count.
 
 ## Security
+
+This list is for direct mode and for protected mode without `allow-shell`.
+For protected mode with `allow-shell: true`, see the
+[Security model](#security-model) above: the agent then gets the whole
+checkout, `.git` included, and may run commands.
 
 - Runs OpenCode in a sanitized copy with `.git`, `.opencode`, project config,
   plugins, `AGENTS.md`, `CLAUDE.md`, MCP, skills, and secret files removed.
