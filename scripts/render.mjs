@@ -145,6 +145,7 @@ export function parseMarker(line) {
  *   reviewerId?: string,
  *   sinceSha?: string,
  *   posted?: boolean,
+ *   stepLimit?: number,
  * }} options
  * @returns {string}
  */
@@ -171,6 +172,11 @@ export function renderSummary(options) {
     lines.push("No actionable findings in this pass.");
   }
   if (options.noAddedLines) lines.push("No added lines to review.");
+  if (options.stepLimit) {
+    lines.push(
+      `The model reached the limit of ${options.stepLimit} steps and answered without more checks. This review may be incomplete.`,
+    );
+  }
   if (options.sinceSha) {
     lines.push(
       `Incremental review of changes since \`${options.sinceSha.slice(0, 12)}\`.`,

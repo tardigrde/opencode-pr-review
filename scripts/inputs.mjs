@@ -5,8 +5,8 @@ const DEFAULTS = {
   maxFindings: 20,
   severityThreshold: "medium",
   maxDiffBytes: 300000,
-  timeoutSeconds: 1500,
-  opencodeVersion: "2.3.2",
+  timeoutSeconds: 1800,
+  opencodeVersion: "2.5.1",
   reviewerId: "default",
 };
 
@@ -62,6 +62,18 @@ function parseInteger(name, value, fallback, min, max) {
     throw new InputError(`${name} must be between ${min} and ${max}`);
   }
   return parsed;
+}
+
+/**
+ * @param {string} name
+ * @param {string | undefined} value
+ * @param {number} min
+ * @param {number} max
+ * @returns {number | undefined}
+ */
+function parseOptionalInteger(name, value, min, max) {
+  if (value === undefined) return undefined;
+  return parseInteger(name, value, min, min, max);
 }
 
 /**
@@ -259,7 +271,14 @@ export function readInputs(env = process.env) {
       optional(env, "INPUT_TIMEOUT_SECONDS"),
       DEFAULTS.timeoutSeconds,
       60,
-      1800,
+      3600,
+    ),
+    // No default: without it the model has no step limit.
+    maxSteps: parseOptionalInteger(
+      "max-steps",
+      optional(env, "INPUT_MAX_STEPS"),
+      1,
+      1000,
     ),
     dryRun,
     force,
