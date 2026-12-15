@@ -84,8 +84,87 @@ export function readInputs(env = process.env) {
     throw new InputError("model must use provider/model format");
   }
 
-  const apiKey = optional(env, "INPUT_OPENCODE_API_KEY");
-  if (!apiKey) throw new InputError("opencode-api-key is required");
+  const mode = optional(env, "INPUT_MODE") ?? "direct";
+  if (!["direct", "protected"].includes(mode)) {
+    throw new InputError("mode must be direct or protected");
+  }
+  const protectedMode = mode === "protected";
+  /**
+   * @param {string} name
+   * @param {string} input
+   */
+  const protectedOnly = (name, input) => {
+    if (!protectedMode && optional(env, name) !== undefined) {
+      throw new InputError(`${input} needs mode: protected`);
+    }
+  };
+  for (const [name, input] of [
+    ["INPUT_PR_NUMBER", "pr-number"],
+    ["INPUT_EXPECTED_HEAD_SHA", "expected-head-sha"],
+    ["INPUT_ALLOWED_DISPATCHERS", "allowed-dispatchers"],
+    ["INPUT_SETUP_COMMAND", "setup-command"],
+    ["INPUT_API_BASE_URL", "api-base-url"],
+    ["INPUT_API_TOKEN", "api-token"],
+    ["INPUT_PROXY_UPSTREAM", "proxy-upstream"],
+  ]) {
+    protectedOnly(name, input);
+  }
+  const allowShell = parseBoolean(
+    "allow-shell",
+    optional(env, "INPUT_ALLOW_SHELL"),
+    false,
+  );
+  if (allowShell && !protectedMode) {
+    throw new InputError("allow-shell needs mode: protected");
+  }
+
+  const apiBaseUrl = optional(env, "INPUT_API_BASE_URL") ?? "";
+  const apiToken = optional(env, "INPUT_API_TOKEN") ?? "";
+  if (Boolean(apiBaseUrl) !== Boolean(apiToken)) {
+    throw new InputError("api-base-url and api-token go together");
+  }
+  if (apiBaseUrl && !/^https?:\/\/[^\s]+$/.test(apiBaseUrl)) {
+    throw new InputError("api-base-url must be an http(s) URL");
+  }
+  const proxyUpstream = optional(env, "INPUT_PROXY_UPSTREAM") ?? "";
+  if (
+    proxyUpstream &&
+    !/^https:\/\/[^\s]+$/.test(proxyUpstream) &&
+    // A loopback upstream is for tests (the isolation check).
+    !/^http:\/\/127\.0\.0\.1(:\d+)?(\/[^\s]*)?$/.test(proxyUpstream)
+  ) {
+    throw new InputError("proxy-upstream must be an https URL");
+  }
+
+  const apiKey = optional(env, "INPUT_OPENCODE_API_KEY") ?? "";
+  if (!apiKey && !apiBaseUrl) {
+    throw new InputError("opencode-api-key is required");
+  }
+
+  const prNumberRaw = optional(env, "INPUT_PR_NUMBER");
+  const prNumber =
+    prNumberRaw === undefined
+      ? undefined
+      : parseInteger("pr-number", prNumberRaw, 0, 1, 1e9);
+  const expectedHeadSha = optional(env, "INPUT_EXPECTED_HEAD_SHA") ?? "";
+  if (expectedHeadSha && !/^[0-9a-f]{40}$/.test(expectedHeadSha)) {
+    throw new InputError("expected-head-sha must be a full 40-character SHA");
+  }
+  const allowedDispatchers = (optional(env, "INPUT_ALLOWED_DISPATCHERS") ?? "")
+    .split(/[\s,]+/)
+    .filter(Boolean);
+  for (const id of allowedDispatchers) {
+    if (!/^\d+$/.test(id)) {
+      throw new InputError(
+        "allowed-dispatchers must list numeric account ids, not logins",
+      );
+    }
+  }
+  const runAsUser = optional(env, "INPUT_RUN_AS_USER") ?? "agentrun";
+  if (!/^[a-z_][a-z0-9_-]{0,31}$/.test(runAsUser)) {
+    throw new InputError("run-as-user must be a plain unix user name");
+  }
+  const setupCommand = optional(env, "INPUT_SETUP_COMMAND") ?? "";
 
   const prompt = optional(env, "INPUT_PROMPT") ?? "";
   const promptFileValue = optional(env, "INPUT_PROMPT_FILE");
@@ -168,5 +247,15 @@ export function readInputs(env = process.env) {
     focus,
     post,
     sinceSha,
+    mode,
+    prNumber,
+    expectedHeadSha,
+    allowedDispatchers,
+    runAsUser,
+    allowShell,
+    setupCommand,
+    apiBaseUrl,
+    apiToken,
+    proxyUpstream,
   };
 }

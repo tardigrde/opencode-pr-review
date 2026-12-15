@@ -10,6 +10,7 @@ export default [
       globals: {
         AbortSignal: "readonly",
         Buffer: "readonly",
+        Response: "readonly",
         URL: "readonly",
         clearTimeout: "readonly",
         console: "readonly",
