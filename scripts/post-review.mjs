@@ -1,21 +1,44 @@
-import { marker } from "./render.mjs";
+import { DEFAULT_REVIEWER, marker, parseMarker } from "./render.mjs";
+
+/**
+ * @param {string} body
+ * @returns {string | undefined}
+ */
+function lastLine(body) {
+  return body
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .at(-1);
+}
 
 /**
  * @param {Array<any>} reviews
  * @param {string} botLogin
  * @param {string} headSha
  * @param {string} baseSha
+ * @param {string} [reviewerId]
  * @returns {any | undefined}
  */
-export function findExistingReview(reviews, botLogin, headSha, baseSha) {
-  const expected = marker(headSha, baseSha);
+export function findExistingReview(
+  reviews,
+  botLogin,
+  headSha,
+  baseSha,
+  reviewerId = DEFAULT_REVIEWER,
+) {
+  const expected = marker(headSha, baseSha, reviewerId);
   const candidates = reviews
     .filter(
       (review) =>
         review &&
         review.state !== "PENDING" &&
         review.user?.login === botLogin &&
-        typeof review.body === "string",
+        typeof review.body === "string" &&
+        // A review with no marker counts only for the default reviewer, as
+        // before reviewer ids existed; a named reviewer ignores it.
+        (parseMarker(lastLine(review.body) ?? "")?.reviewerId ??
+          DEFAULT_REVIEWER) === reviewerId,
     )
     .sort((left, right) => {
       const leftTime = new Date(
@@ -29,12 +52,7 @@ export function findExistingReview(reviews, botLogin, headSha, baseSha) {
 
   const latest = candidates.at(-1);
   if (!latest) return undefined;
-  const lastLine = latest.body
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .at(-1);
-  return lastLine === expected ? latest : undefined;
+  return lastLine(latest.body) === expected ? latest : undefined;
 }
 
 /**
@@ -64,15 +82,18 @@ export function buildComments(findings) {
  *   force: boolean,
  *   dryRun: boolean,
  *   botLogin: string,
+ *   reviewerId?: string,
  * }} options
  */
 export async function postReview(options) {
+  const reviewerId = options.reviewerId ?? DEFAULT_REVIEWER;
   const reviews = await options.client.getReviews(options.pullNumber);
   const existing = findExistingReview(
     reviews,
     options.botLogin,
     options.headSha,
     options.baseSha,
+    reviewerId,
   );
   if (existing && !options.force) {
     return {
@@ -111,7 +132,7 @@ export async function postReview(options) {
   } catch (error) {
     if (error?.status !== 422) throw error;
     const note = `${comments.length} inline comments omitted by GitHub validation.`;
-    const markerLine = marker(options.headSha, options.baseSha);
+    const markerLine = marker(options.headSha, options.baseSha, reviewerId);
     const fallbackBody = options.body.includes(markerLine)
       ? options.body.replace(markerLine, `${note}\n\n${markerLine}`)
       : `${options.body}\n\n${note}`;

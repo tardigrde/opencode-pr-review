@@ -108,18 +108,25 @@ with a small environment allowlist and disables project config and plugins.
 | `dry-run`            | `false`                           | Print the payload and do not post                  |
 | `force`              | `false`                           | Post even when a review marker exists at this head |
 | `opencode-version`   | `2.3.2`                           | Exact OpenCode CLI version                         |
+| `reviewer-id`        | `default`                         | Reviewer name; markers and `force` work per id     |
+| `focus`              | empty                             | Extra focus for this reviewer                      |
+| `post`               | `review`                          | `review` posts; `none` writes only the JSON file   |
+| `since-sha`          | empty                             | Review only the commits after this SHA             |
 
 ## Outputs
 
-| Output          | Meaning                                                           |
-| --------------- | ----------------------------------------------------------------- |
-| `findings`      | Inline comments in the review, or the would-post count in dry-run |
-| `review-id`     | Review id when posted; empty for dry-run and skip                 |
-| `posted`        | `true` when a review was posted                                   |
-| `skipped`       | `true` when the run was skipped                                   |
-| `omitted`       | Findings dropped or truncated by validation                       |
-| `input-tokens`  | Input tokens used by the model run; `0` when skipped              |
-| `output-tokens` | Output tokens used by the model run; `0` when skipped             |
+| Output             | Meaning                                                           |
+| ------------------ | ----------------------------------------------------------------- |
+| `findings`         | Inline comments in the review, or the would-post count in dry-run |
+| `review-id`        | Review id when posted; empty for dry-run and skip                 |
+| `posted`           | `true` when a review was posted                                   |
+| `skipped`          | `true` when the run was skipped                                   |
+| `omitted`          | Findings dropped or truncated by validation                       |
+| `input-tokens`     | Input tokens used by the model run; `0` when skipped              |
+| `output-tokens`    | Output tokens used by the model run; `0` when skipped             |
+| `duration-seconds` | Seconds the model run took; `0` when skipped                      |
+| `model`            | The model used                                                    |
+| `findings-file`    | Path of the JSON file with this reviewer's findings               |
 
 Each run that calls the model also logs one `usage:` line and adds a usage
 table (model, tokens, cost, duration) to the job summary. The `cost` value is
@@ -197,6 +204,91 @@ with:
 `prompt` and `prompt-file` cannot be combined. The default prompt ships with the
 action.
 
+## Parallel reviewers
+
+Run several reviewers on one PR with a job matrix. Give each one a
+`reviewer-id` and a `focus`:
+
+```yaml
+strategy:
+  # OpenCode Go allows about 6 parallel calls per model.
+  max-parallel: 3
+  matrix:
+    include:
+      - id: loop
+        focus: agent loop and abort
+      - id: data
+        focus: persisted data and the 1.x contract
+      - id: security
+        focus: security and privacy
+steps:
+  # checkout and setup-node as in the quick start
+  - uses: tardigrde/opencode-pr-review@v1
+    id: review
+    with:
+      opencode-api-key: ${{ secrets.OPENCODE_API_KEY }}
+      github-token: ${{ secrets.GITHUB_TOKEN }}
+      reviewer-id: ${{ matrix.id }}
+      focus: ${{ matrix.focus }}
+      post: none
+  - uses: actions/upload-artifact@<full-sha>
+    with:
+      name: findings-${{ matrix.id }}
+      path: ${{ steps.review.outputs.findings-file }}
+```
+
+- The review marker, the duplicate check, and `force` work per reviewer id. Two
+  reviewers with different ids never skip each other. The `default` id keeps
+  the old marker, so existing reviews still count.
+- With `post: review`, each reviewer posts its own review and names itself in
+  the summary and in each comment.
+- With `post: none`, the action posts nothing. It writes the findings file and
+  the job summary. A later job can download the artifacts and post one merged
+  result.
+- Matrix jobs cannot merge their outputs. Use an artifact for each findings
+  file, as above.
+
+The findings file is JSON:
+
+```json
+{
+  "version": 1,
+  "reviewer": "security",
+  "model": "opencode-go/deepseek-v4.1-flash",
+  "pullNumber": 12,
+  "headSha": "<sha>",
+  "baseSha": "<sha>",
+  "sinceSha": null,
+  "skipped": false,
+  "findings": [
+    {
+      "reviewer": "security",
+      "path": "src/a.ts",
+      "line": 42,
+      "severity": "high",
+      "title": "Short title",
+      "problem": "Concrete failing condition and impact.",
+      "fix": "One or two sentences.",
+      "proven": true,
+      "proof": { "command": "npm test -- a", "output": "1 failing" },
+      "body": "<the rendered comment>"
+    }
+  ]
+}
+```
+
+A finding is `proven` when the model gives the command it ran and the output
+that decides it. The action does not run the command again. The caller decides
+what to trust. In the default (direct) mode the model has no shell, so findings
+are usually not proven.
+
+### Incremental review
+
+Set `since-sha` to the head of the last review. The model gets only the diff
+of the newer commits, and the action keeps only findings on lines that those
+commits added. If `since-sha` is not an ancestor of the head (for example
+after a force-push), the action runs a full review.
+
 ## Idempotency and re-runs
 
 The review body ends with a hidden marker:
@@ -204,6 +296,9 @@ The review body ends with a hidden marker:
 ```html
 <!-- opencode-pr-review:v2 head=<head-sha> base=<base-sha> -->
 ```
+
+A reviewer with an id other than `default` adds ` reviewer=<id>` to the
+marker.
 
 A re-run at the same head is skipped unless `force: true`. The action paginates
 the review list and only trusts the latest review from the bot. A stale or
@@ -232,6 +327,7 @@ npm ci --ignore-scripts
 npm test
 npm run lint
 npm run format:check
+npm run typecheck
 ```
 
 The test suite uses Node's built-in runner. It includes a fake OpenCode binary

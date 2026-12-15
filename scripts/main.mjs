@@ -2,13 +2,19 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { readInputs } from "./inputs.mjs";
+import { readInputs, REVIEWER_ID } from "./inputs.mjs";
 import { GitHubClient } from "./github.mjs";
-import { registerSecret, redact, redactError } from "./redact.mjs";
+import {
+  registerSecret,
+  redact,
+  redactError,
+  secretValues,
+} from "./redact.mjs";
 import {
   checkGitCredentials,
   collectDiff,
   DiffTooLargeError,
+  isAncestor,
   parseGitHubFiles,
   readBaseFile,
   validateRepo,
@@ -42,10 +48,49 @@ export function setOutput(name, value) {
 
 /**
  * @param {import("./usage.mjs").Usage} usage
+ * @param {number} [durationSeconds]
  */
-function setUsageOutputs(usage) {
+function setUsageOutputs(usage, durationSeconds = 0) {
   setOutput("input_tokens", usage.input);
   setOutput("output_tokens", usage.output);
+  setOutput("duration_seconds", durationSeconds);
+}
+
+/** What is known about the run so far; a skip record uses it. */
+const runInfo = {
+  reviewerId: "default",
+  model: "",
+  /** @type {number | null} */
+  pullNumber: null,
+  /** @type {string | null} */
+  headSha: null,
+  /** @type {string | null} */
+  baseSha: null,
+  /** @type {string | null} */
+  sinceSha: null,
+};
+
+/**
+ * @param {string} reviewerId
+ * @returns {string}
+ */
+export function findingsFilePath(reviewerId) {
+  return path.join(
+    process.env.RUNNER_TEMP ?? os.tmpdir(),
+    "opencode-pr-review",
+    `findings-${reviewerId}.json`,
+  );
+}
+
+/**
+ * @param {string} reviewerId
+ * @param {string} serialized
+ */
+function writeFindingsFile(reviewerId, serialized) {
+  const file = findingsFilePath(reviewerId);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, `${redact(serialized)}\n`, { mode: 0o600 });
+  setOutput("findings_file", file);
 }
 
 /**
@@ -53,6 +98,22 @@ function setUsageOutputs(usage) {
  */
 function skip(reason) {
   console.log(`opencode-pr-review: skipped (${reason})`);
+  writeFindingsFile(
+    runInfo.reviewerId,
+    JSON.stringify({
+      version: 1,
+      reviewer: runInfo.reviewerId,
+      model: runInfo.model || null,
+      pullNumber: runInfo.pullNumber,
+      headSha: runInfo.headSha,
+      baseSha: runInfo.baseSha,
+      sinceSha: runInfo.sinceSha,
+      skipped: true,
+      reason,
+      findings: [],
+    }),
+  );
+  setOutput("model", runInfo.model);
   setUsageOutputs(emptyUsage());
   setOutput("findings", 0);
   setOutput("review_id", "");
@@ -95,7 +156,6 @@ export function eventSkipReason(event, env) {
 }
 
 /**
- * @param {any} event
  * @returns {string}
  */
 function defaultPrompt() {
@@ -124,11 +184,19 @@ export async function main() {
     );
   }
 
+  // An early skip happens before the inputs are read; name the right file.
+  const rawReviewer = process.env.INPUT_REVIEWER_ID;
+  if (rawReviewer && REVIEWER_ID.test(rawReviewer))
+    runInfo.reviewerId = rawReviewer;
+  runInfo.model = process.env.INPUT_MODEL ?? "";
+
   const event = readEvent();
   const skipReason = eventSkipReason(event, process.env);
   if (skipReason) return skip(skipReason);
 
   const inputs = readInputs();
+  runInfo.reviewerId = inputs.reviewerId;
+  runInfo.model = inputs.model;
   registerSecret(inputs.apiKey);
   registerSecret(inputs.githubToken);
 
@@ -137,6 +205,10 @@ export async function main() {
   const headSha = pr.head.sha;
   const baseSha = pr.base.sha;
   const pullNumber = pr.number;
+  runInfo.pullNumber = Number.isInteger(pullNumber) ? pullNumber : null;
+  runInfo.headSha = headSha ?? null;
+  runInfo.baseSha = baseSha ?? null;
+  runInfo.sinceSha = inputs.sinceSha || null;
 
   if (!process.env.GITHUB_REPOSITORY)
     throw new Error("GITHUB_REPOSITORY is not set");
@@ -176,8 +248,9 @@ export async function main() {
   const botLogin = await client.getBotLogin();
   const reviews = await client.getReviews(pullNumber);
   if (
+    inputs.post === "review" &&
     !inputs.force &&
-    findExistingReview(reviews, botLogin, headSha, baseSha)
+    findExistingReview(reviews, botLogin, headSha, baseSha, inputs.reviewerId)
   ) {
     return skip("review marker already exists at this head");
   }
@@ -217,27 +290,55 @@ export async function main() {
     };
   }
 
-  if (local.map.size === 0) {
-    const body = renderSummary({
+  let promptDiff = local.text;
+  let anchorMap = local.map;
+  let sinceSha = "";
+  if (inputs.sinceSha) {
+    if (inputs.sinceSha === headSha)
+      return skip("no new commits since since-sha");
+    if (isAncestor(workspace, inputs.sinceSha, headSha)) {
+      let incremental;
+      try {
+        incremental = await collectDiff({
+          workspace,
+          baseSha: inputs.sinceSha,
+          headSha,
+          maxBytes: inputs.maxDiffBytes,
+          text: true,
+        });
+      } catch (error) {
+        if (error instanceof DiffTooLargeError) return skip(error.message);
+        throw error;
+      }
+      promptDiff = incremental.text;
+      anchorMap = intersectLines(local.map, incremental.map);
+      sinceSha = inputs.sinceSha;
+    } else {
+      console.log(
+        "opencode-pr-review: since-sha is not an ancestor of the head; running a full review",
+      );
+    }
+  }
+
+  const context = {
+    client,
+    inputs,
+    pullNumber,
+    headSha,
+    baseSha,
+    botLogin,
+    sinceSha,
+  };
+
+  if (anchorMap.size === 0) {
+    return deliver(context, {
       findings: [],
       omitted: ZERO_OMITTED,
       truncated: 0,
-      headSha,
-      baseSha,
+      usage: emptyUsage(),
+      durationSeconds: 0,
       noAddedLines: true,
     });
-    const result = await postReview({
-      client,
-      pullNumber,
-      headSha,
-      baseSha,
-      body,
-      findings: [],
-      force: inputs.force,
-      dryRun: inputs.dryRun,
-      botLogin,
-    });
-    return finish(result, 0);
   }
 
   let customPrompt;
@@ -253,10 +354,12 @@ export async function main() {
     baseSha,
     headSha,
     pr,
-    diff: local.text,
+    diff: promptDiff,
     customPrompt,
     maxFindings: inputs.maxFindings,
     severityThreshold: inputs.severityThreshold,
+    focus: inputs.focus,
+    sinceSha,
   });
 
   const sandbox = createSandbox({ workspace, model: inputs.model });
@@ -298,28 +401,108 @@ export async function main() {
 
   const raw = extractJson(modelText);
   const validation = validateFindings(raw, {
-    localMap: local.map,
+    localMap: anchorMap,
     githubMap: github.map,
     severityThreshold: inputs.severityThreshold,
     maxFindings: inputs.maxFindings,
   });
 
-  const findings = validation.findings.map((finding) => ({
-    ...finding,
-    body: renderComment(finding),
-  }));
-  const body = renderSummary({
+  return deliver(context, {
     findings: validation.findings,
     omitted: validation.omitted,
     truncated: validation.truncated,
+    usage,
+    durationSeconds,
+  });
+}
+
+/**
+ * Keep only lines that are added in both maps.
+ * @param {Map<string, Set<number>>} left
+ * @param {Map<string, Set<number>>} right
+ * @returns {Map<string, Set<number>>}
+ */
+export function intersectLines(left, right) {
+  /** @type {Map<string, Set<number>>} */
+  const result = new Map();
+  for (const [pathName, lines] of left) {
+    const other = right.get(pathName);
+    if (!other) continue;
+    const kept = new Set([...lines].filter((line) => other.has(line)));
+    if (kept.size > 0) result.set(pathName, kept);
+  }
+  return result;
+}
+
+/**
+ * Render, check for secrets, write the findings file, then post (or not).
+ * @param {{
+ *   client: GitHubClient,
+ *   inputs: ReturnType<typeof readInputs>,
+ *   pullNumber: number,
+ *   headSha: string,
+ *   baseSha: string,
+ *   botLogin: string,
+ *   sinceSha: string,
+ * }} context
+ * @param {{
+ *   findings: Array<any>,
+ *   omitted: Record<string, number>,
+ *   truncated: number,
+ *   usage: import("./usage.mjs").Usage,
+ *   durationSeconds: number,
+ *   noAddedLines?: boolean,
+ * }} review
+ */
+async function deliver(context, review) {
+  const { inputs, headSha, baseSha } = context;
+  const findings = review.findings.map((finding) => ({
+    ...finding,
+    body: renderComment(finding, inputs.reviewerId),
+  }));
+  const body = renderSummary({
+    findings: review.findings,
+    omitted: review.omitted,
+    truncated: review.truncated,
     headSha,
     baseSha,
+    noAddedLines: review.noAddedLines,
+    reviewerId: inputs.reviewerId,
+    sinceSha: context.sinceSha,
   });
 
-  for (const secret of [inputs.apiKey, inputs.githubToken]) {
-    if (!secret) continue;
+  const record = {
+    version: 1,
+    reviewer: inputs.reviewerId,
+    model: inputs.model,
+    pullNumber: context.pullNumber,
+    headSha,
+    baseSha,
+    sinceSha: context.sinceSha || null,
+    skipped: false,
+    durationSeconds: review.durationSeconds,
+    usage: review.usage,
+    omitted: review.omitted,
+    findings: findings.map((finding) => ({
+      reviewer: inputs.reviewerId,
+      path: finding.path,
+      line: finding.line,
+      ...(finding.start_line ? { start_line: finding.start_line } : {}),
+      severity: finding.severity,
+      title: finding.title,
+      problem: finding.problem,
+      fix: finding.fix,
+      proven: finding.proven === true,
+      ...(finding.proof ? { proof: finding.proof } : {}),
+      body: finding.body,
+    })),
+  };
+  const serialized = JSON.stringify(record, null, 2);
+
+  for (const secret of secretValues()) {
     if (
       body.includes(secret) ||
+      serialized.includes(secret) ||
       findings.some((finding) => finding.body.includes(secret))
     ) {
       throw new Error(
@@ -327,20 +510,33 @@ export async function main() {
       );
     }
   }
+  writeFindingsFile(inputs.reviewerId, serialized);
+
+  if (inputs.post === "none") {
+    // Nothing is posted, so the job summary carries the review.
+    writeStepSummary(body);
+    return finish(
+      { skipped: false, notPosted: true, findings: findings.length },
+      review.omitted,
+      review.usage,
+      review.durationSeconds,
+    );
+  }
 
   const result = await postReview({
-    client,
-    pullNumber,
+    client: context.client,
+    pullNumber: context.pullNumber,
     headSha,
     baseSha,
     body,
     findings,
     force: inputs.force,
     dryRun: inputs.dryRun,
-    botLogin,
+    botLogin: context.botLogin,
+    reviewerId: inputs.reviewerId,
   });
 
-  return finish(result, validation.omitted, usage);
+  return finish(result, review.omitted, review.usage, review.durationSeconds);
 }
 
 /**
@@ -355,9 +551,11 @@ function writeStepSummary(markdown) {
  * @param {any} result
  * @param {Record<string, number>} omitted
  * @param {import("./usage.mjs").Usage} [usage]
+ * @param {number} [durationSeconds]
  */
-function finish(result, omitted, usage = emptyUsage()) {
-  setUsageOutputs(usage);
+function finish(result, omitted, usage = emptyUsage(), durationSeconds = 0) {
+  setOutput("model", runInfo.model);
+  setUsageOutputs(usage, durationSeconds);
   const omittedTotal = Object.values(omitted).reduce(
     (sum, value) => sum + value,
     0,
@@ -368,6 +566,18 @@ function finish(result, omitted, usage = emptyUsage()) {
     setOutput("review_id", "");
     setOutput("posted", "false");
     setOutput("skipped", "true");
+    setOutput("omitted", omittedTotal);
+    return 0;
+  }
+
+  if (result.notPosted) {
+    console.log(
+      `opencode-pr-review: post is none; wrote ${result.findings} findings to the findings file`,
+    );
+    setOutput("findings", result.findings);
+    setOutput("review_id", "");
+    setOutput("posted", "false");
+    setOutput("skipped", "false");
     setOutput("omitted", omittedTotal);
     return 0;
   }

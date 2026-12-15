@@ -7,7 +7,10 @@ const DEFAULTS = {
   maxDiffBytes: 300000,
   timeoutSeconds: 1500,
   opencodeVersion: "2.3.2",
+  reviewerId: "default",
 };
+
+export const REVIEWER_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/;
 
 /**
  * @param {Record<string, string | undefined>} env
@@ -104,6 +107,28 @@ export function readInputs(env = process.env) {
 
   const dryRun = parseBoolean("dry-run", optional(env, "INPUT_DRY_RUN"), false);
   const force = parseBoolean("force", optional(env, "INPUT_FORCE"), false);
+  const reviewerId = optional(env, "INPUT_REVIEWER_ID") ?? DEFAULTS.reviewerId;
+  if (!REVIEWER_ID.test(reviewerId)) {
+    throw new InputError(
+      "reviewer-id must be 1-40 letters, digits, dots, dashes, or underscores",
+    );
+  }
+
+  const focus = optional(env, "INPUT_FOCUS") ?? "";
+  if (focus.length > 2000) {
+    throw new InputError("focus must be at most 2000 characters");
+  }
+
+  const post = optional(env, "INPUT_POST") ?? "review";
+  if (!["review", "none"].includes(post)) {
+    throw new InputError("post must be review or none");
+  }
+
+  const sinceSha = optional(env, "INPUT_SINCE_SHA") ?? "";
+  if (sinceSha && !/^[0-9a-f]{40}$/.test(sinceSha)) {
+    throw new InputError("since-sha must be a full 40-character commit SHA");
+  }
+
   const githubToken = optional(env, "INPUT_GITHUB_TOKEN") ?? "";
   if (!dryRun && !githubToken)
     throw new InputError("github-token is required unless dry-run is true");
@@ -139,5 +164,9 @@ export function readInputs(env = process.env) {
     dryRun,
     force,
     opencodeVersion,
+    reviewerId,
+    focus,
+    post,
+    sinceSha,
   };
 }
