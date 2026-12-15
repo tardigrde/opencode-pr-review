@@ -33,6 +33,8 @@ export function capDiffLines(diff, lineLimit = 2000) {
  *   customPrompt: string,
  *   maxFindings: number,
  *   severityThreshold: string,
+ *   focus?: string,
+ *   sinceSha?: string,
  *   nonce?: string,
  * }} options
  * @returns {string}
@@ -59,7 +61,7 @@ Severity threshold: ${options.severityThreshold}
 <untrusted-${nonce}>
 PR number: ${options.pr.number}
 Base SHA: ${options.baseSha}
-Head SHA: ${options.headSha}
+Head SHA: ${options.headSha}${options.sinceSha ? `\nIncremental review: the diff below covers only the commits after ${options.sinceSha}. Earlier commits were reviewed already.` : ""}
 Title: ${capText(options.pr.title ?? "", 500)}
 Body:
 ${body}
@@ -70,7 +72,7 @@ ${diff}
 
 Custom review instructions from the repository owner:
 ${options.customPrompt || "No extra instructions."}
-
+${options.focus ? `\nFocus for this reviewer (from the repository owner): ${options.focus}\nReport only findings in this focus.\n` : ""}
 Return JSON only, with no prose outside the JSON:
 {"findings":[{"path":"src/example.ts","line":42,"start_line":40,"severity":"high","title":"Short title","problem":"Concrete failing condition and impact.","fix":"One or two sentences."}]}
 
@@ -82,5 +84,6 @@ Each finding must use:
 - title: max 72 characters
 - problem: max 560 characters
 - fix: max 280 characters
+- proof: optional {"command": "...", "output": "..."}. Add it only when you ran a command that shows the problem: the exact command and the output lines that decide it.
 `;
 }

@@ -6,6 +6,7 @@ import path from "node:path";
 import { afterEach, describe, test } from "node:test";
 import {
   collectDiff,
+  diffStats,
   parseDiff,
   parsePatch,
   unquoteGitPath,
@@ -190,6 +191,40 @@ describe("collectDiff", () => {
       paths: ["f.js"],
     });
     assert.deepEqual([...forced.map.get("f.js")], [2]);
+  });
+});
+
+describe("diffStats", () => {
+  test("counts files, added and removed lines, and bytes", () => {
+    const text = [
+      "diff --git a/a.js b/a.js",
+      "--- a/a.js",
+      "+++ b/a.js",
+      "@@ -1,2 +1,3 @@",
+      " keep",
+      "-old",
+      "+new",
+      "+++still added",
+      "diff --git a/b.js b/b.js",
+      "--- a/b.js",
+      "+++ b/b.js",
+      "@@ -1 +1 @@",
+      "-x",
+      "+y",
+      "",
+    ].join("\n");
+    assert.deepEqual(diffStats(text), {
+      files: 2,
+      added: 3,
+      removed: 2,
+      bytes: Buffer.byteLength(text),
+    });
+    assert.deepEqual(diffStats(""), {
+      files: 0,
+      added: 0,
+      removed: 0,
+      bytes: 0,
+    });
   });
 });
 

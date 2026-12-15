@@ -89,6 +89,17 @@ describe("sandbox", () => {
     }
   });
 
+  test("sets a step limit on the agent only when asked", () => {
+    const withLimit = JSON.parse(
+      buildOpenCodeConfig({ workspace: "/tmp/w", model: "m/x", maxSteps: 25 }),
+    );
+    assert.equal(withLimit.agents["pr-reviewer"].steps, 25);
+    const without = JSON.parse(
+      buildOpenCodeConfig({ workspace: "/tmp/w", model: "m/x" }),
+    );
+    assert.equal("steps" in without.agents["pr-reviewer"], false);
+  });
+
   test("builds a deny-all config with a dedicated agent", () => {
     const workspacePath = "/tmp/opencode-pr-review-workspace";
     const config = JSON.parse(
