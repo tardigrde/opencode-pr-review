@@ -128,6 +128,25 @@ function validPath(path) {
 }
 
 /**
+ * A proof is the command the model says it ran and the output that decides it.
+ * The action does not run the command again; the caller decides what to trust.
+ * @param {unknown} value
+ * @returns {{command: string, output: string} | undefined}
+ */
+export function readProof(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    return undefined;
+  const { command, output } = /** @type {any} */ (value);
+  if (typeof command !== "string" || typeof output !== "string")
+    return undefined;
+  if (!command.trim() || !output.trim()) return undefined;
+  return {
+    command: truncate(command.trim(), 300).value,
+    output: truncate(output.trim(), 600).value,
+  };
+}
+
+/**
  * @param {any} raw
  * @param {{
  *   localMap: Map<string, Set<number>>,
@@ -209,6 +228,8 @@ export function validateFindings(raw, options) {
       }
     }
 
+    const proof = readProof(entry.proof);
+
     const cappedTitle = truncate(title.trim(), 72);
     const cappedProblem = truncate(problem.trim(), 560);
     const cappedFix = truncate(fix.trim(), 280);
@@ -223,6 +244,8 @@ export function validateFindings(raw, options) {
       title: cappedTitle.value,
       problem: cappedProblem.value,
       fix: cappedFix.value,
+      ...(proof ? { proof } : {}),
+      proven: proof !== undefined,
       normalizedTitle: normalizeTitle(cappedTitle.value),
     });
   }

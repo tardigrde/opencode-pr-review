@@ -11,8 +11,9 @@ inputs:
     required: false
     default: opencode-go/deepseek-v4.1-flash
   opencode-api-key:
-    description: OpenCode Go or Console API key
-    required: true
+    description: OpenCode Go or Console API key. Required unless api-base-url is set
+    required: false
+    default: ""
   github-token:
     description: GitHub token used only by the posting script
     required: false
@@ -22,7 +23,7 @@ inputs:
     required: false
     default: ""
   prompt-file:
-    description: Repo-relative prompt path read from the base commit
+    description: Repo-relative prompt path. Direct mode reads it from the PR base commit; protected mode from the default-branch commit of the run
     required: false
     default: ""
   max-findings:
@@ -38,9 +39,13 @@ inputs:
     required: false
     default: "300000"
   timeout-seconds:
-    description: OpenCode child timeout in seconds
+    description: OpenCode child timeout in seconds (60 to 3600)
     required: false
-    default: "1500"
+    default: "1800"
+  max-steps:
+    description: Optional step limit for the model (1 to 1000). At the limit the model must answer without tools. Empty means no limit.
+    required: false
+    default: ""
   dry-run:
     description: Print the payload and do not post
     required: false
@@ -52,7 +57,63 @@ inputs:
   opencode-version:
     description: Exact OpenCode CLI version
     required: false
-    default: "2.3.2"
+    default: "2.5.1"
+  reviewer-id:
+    description: Reviewer name. Markers, duplicate checks, and force work per id, so parallel reviewers do not skip each other
+    required: false
+    default: default
+  focus:
+    description: Extra focus for this reviewer, appended to the prompt
+    required: false
+    default: ""
+  post:
+    description: review posts a GitHub review; none writes only the findings file and the job summary
+    required: false
+    default: review
+  since-sha:
+    description: Review only the commits after this SHA. Falls back to a full review if it is not an ancestor of the head
+    required: false
+    default: ""
+  mode:
+    description: direct (key goes to the model process, pull_request event) or protected (key proxy, separate unix user, workflow_run or workflow_dispatch)
+    required: false
+    default: direct
+  pr-number:
+    description: Protected mode. Pull request to review; required for workflow_dispatch
+    required: false
+    default: ""
+  expected-head-sha:
+    description: Protected mode. The head SHA to review; defaults to workflow_run.head_sha. The run skips if the PR head differs
+    required: false
+    default: ""
+  allowed-dispatchers:
+    description: Protected mode. Numeric account ids that may review a fork PR by workflow_dispatch
+    required: false
+    default: ""
+  run-as-user:
+    description: Protected mode. Unix user for the model process (default agentrun); created with sudo if missing
+    required: false
+    default: ""
+  allow-shell:
+    description: Protected mode. Let the model run commands to prove findings
+    required: false
+    default: "false"
+  setup-command:
+    description: Protected mode. Command run as run-as-user in the PR workspace before the model (for example a dependency install); it gets no key and no token
+    required: false
+    default: ""
+  api-base-url:
+    description: Protected mode. Base URL of your own key proxy; replaces the built-in proxy
+    required: false
+    default: ""
+  api-token:
+    description: Protected mode. Token for api-base-url
+    required: false
+    default: ""
+  proxy-upstream:
+    description: Protected mode. Upstream URL of the built-in proxy (default https://opencode.ai/inference/go/openai/v1)
+    required: false
+    default: ""
 
 outputs:
   findings:
@@ -76,6 +137,21 @@ outputs:
   output-tokens:
     description: Output tokens used by the model run, or 0 when the run was skipped
     value: ${{ steps.review.outputs.output_tokens }}
+  duration-seconds:
+    description: Seconds the model run took, or 0 when the run was skipped
+    value: ${{ steps.review.outputs.duration_seconds }}
+  steps:
+    description: Number of model steps (agentic iterations), or 0 when the run was skipped
+    value: ${{ steps.review.outputs.steps }}
+  stop-reason:
+    description: Why the model run ended (completed, step-limit, timeout or error), or empty when the run was skipped
+    value: ${{ steps.review.outputs.stop_reason }}
+  model:
+    description: The model used
+    value: ${{ steps.review.outputs.model }}
+  findings-file:
+    description: Path of a JSON file with every validated finding of this reviewer
+    value: ${{ steps.review.outputs.findings_file }}
 
 runs:
   using: composite
@@ -115,7 +191,22 @@ runs:
         INPUT_SEVERITY_THRESHOLD: ${{ inputs.severity-threshold }}
         INPUT_MAX_DIFF_BYTES: ${{ inputs.max-diff-bytes }}
         INPUT_TIMEOUT_SECONDS: ${{ inputs.timeout-seconds }}
+        INPUT_MAX_STEPS: ${{ inputs.max-steps }}
         INPUT_DRY_RUN: ${{ inputs.dry-run }}
         INPUT_FORCE: ${{ inputs.force }}
         INPUT_OPENCODE_VERSION: ${{ inputs.opencode-version }}
+        INPUT_REVIEWER_ID: ${{ inputs.reviewer-id }}
+        INPUT_FOCUS: ${{ inputs.focus }}
+        INPUT_POST: ${{ inputs.post }}
+        INPUT_SINCE_SHA: ${{ inputs.since-sha }}
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_PR_NUMBER: ${{ inputs.pr-number }}
+        INPUT_EXPECTED_HEAD_SHA: ${{ inputs.expected-head-sha }}
+        INPUT_ALLOWED_DISPATCHERS: ${{ inputs.allowed-dispatchers }}
+        INPUT_RUN_AS_USER: ${{ inputs.run-as-user }}
+        INPUT_ALLOW_SHELL: ${{ inputs.allow-shell }}
+        INPUT_SETUP_COMMAND: ${{ inputs.setup-command }}
+        INPUT_API_BASE_URL: ${{ inputs.api-base-url }}
+        INPUT_API_TOKEN: ${{ inputs.api-token }}
+        INPUT_PROXY_UPSTREAM: ${{ inputs.proxy-upstream }}
       run: node "$GITHUB_ACTION_PATH/scripts/main.mjs"

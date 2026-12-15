@@ -54,15 +54,34 @@ function cap(value, limit) {
   return `${cut}…`;
 }
 
+export const DEFAULT_REVIEWER = "default";
+
 /**
- * @param {{severity: string, title: string, problem: string, fix: string}} finding
+ * @param {{
+ *   severity: string,
+ *   title: string,
+ *   problem: string,
+ *   fix: string,
+ *   proof?: {command: string, output: string},
+ * }} finding
+ * @param {string} [reviewerId]
  * @returns {string}
  */
-export function renderComment(finding) {
-  const body = `**${SEVERITY_LABEL[finding.severity]} — ${sanitizeInline(finding.title)}**\n\n${sanitizeInline(
-    finding.problem,
-  )}\n\n**Fix:** ${sanitizeInline(finding.fix)}`;
-  return cap(body, 1000);
+export function renderComment(finding, reviewerId = DEFAULT_REVIEWER) {
+  const parts = [
+    `**${SEVERITY_LABEL[finding.severity]} — ${sanitizeInline(finding.title)}**`,
+    sanitizeInline(finding.problem),
+    `**Fix:** ${sanitizeInline(finding.fix)}`,
+  ];
+  if (finding.proof) {
+    parts.push(
+      `**Proof:** ${sanitizeInline(finding.proof.command)} → ${sanitizeInline(finding.proof.output)}`,
+    );
+  }
+  const body = cap(parts.join("\n\n"), finding.proof ? 1600 : 1000);
+  return reviewerId === DEFAULT_REVIEWER
+    ? body
+    : `${body}\n\nReviewer: \`${reviewerId}\``;
 }
 
 /**
@@ -86,12 +105,33 @@ export function formatOmitted(omitted) {
 }
 
 /**
+ * The default reviewer keeps the old marker, so existing reviews still match.
  * @param {string} headSha
  * @param {string} baseSha
+ * @param {string} [reviewerId]
  * @returns {string}
  */
-export function marker(headSha, baseSha) {
-  return `<!-- opencode-pr-review:v2 head=${headSha} base=${baseSha} -->`;
+export function marker(headSha, baseSha, reviewerId = DEFAULT_REVIEWER) {
+  const reviewer =
+    reviewerId === DEFAULT_REVIEWER ? "" : ` reviewer=${reviewerId}`;
+  return `<!-- opencode-pr-review:v2 head=${headSha} base=${baseSha}${reviewer} -->`;
+}
+
+/**
+ * @param {string} line
+ * @returns {{headSha: string, baseSha: string, reviewerId: string} | undefined}
+ */
+export function parseMarker(line) {
+  const match =
+    /^<!-- opencode-pr-review:v2 head=([0-9a-f]+) base=([0-9a-f]+)(?: reviewer=([A-Za-z0-9._-]+))? -->$/.exec(
+      line,
+    );
+  if (!match) return undefined;
+  return {
+    headSha: match[1],
+    baseSha: match[2],
+    reviewerId: match[3] ?? DEFAULT_REVIEWER,
+  };
 }
 
 /**
@@ -102,6 +142,10 @@ export function marker(headSha, baseSha) {
  *   headSha: string,
  *   baseSha: string,
  *   noAddedLines?: boolean,
+ *   reviewerId?: string,
+ *   sinceSha?: string,
+ *   posted?: boolean,
+ *   stepLimit?: number,
  * }} options
  * @returns {string}
  */
@@ -112,13 +156,32 @@ export function renderSummary(options) {
     .filter((severity) => counts[severity] > 0)
     .map((severity) => `${counts[severity]} ${severity}`);
 
-  const lines = ["## OpenCode review"];
+  const reviewerId = options.reviewerId ?? DEFAULT_REVIEWER;
+  const lines = [
+    reviewerId === DEFAULT_REVIEWER
+      ? "## OpenCode review"
+      : `## OpenCode review: ${reviewerId}`,
+  ];
   if (parts.length > 0) {
-    lines.push(`${parts.join(", ")}. See inline comments.`);
+    lines.push(
+      options.posted === false
+        ? `${parts.join(", ")}. Details are in the findings file.`
+        : `${parts.join(", ")}. See inline comments.`,
+    );
   } else {
     lines.push("No actionable findings in this pass.");
   }
   if (options.noAddedLines) lines.push("No added lines to review.");
+  if (options.stepLimit) {
+    lines.push(
+      `The model reached the limit of ${options.stepLimit} steps and answered without more checks. This review may be incomplete.`,
+    );
+  }
+  if (options.sinceSha) {
+    lines.push(
+      `Incremental review of changes since \`${options.sinceSha.slice(0, 12)}\`.`,
+    );
+  }
 
   const omitted = formatOmitted(options.omitted);
   if (omitted) lines.push(omitted);
@@ -127,6 +190,6 @@ export function renderSummary(options) {
       `${options.truncated} finding${options.truncated === 1 ? "" : "s"} truncated.`,
     );
   }
-  lines.push(marker(options.headSha, options.baseSha));
+  lines.push(marker(options.headSha, options.baseSha, reviewerId));
   return lines.join("\n\n");
 }
