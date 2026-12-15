@@ -3,7 +3,18 @@ import { asUserArgs, killUser } from "./protected.mjs";
 import { redact } from "./redact.mjs";
 import { parseUsage } from "./usage.mjs";
 
-export class OpenCodeError extends Error {}
+export class OpenCodeError extends Error {
+  /**
+   * @param {string} message
+   * @param {{usage?: import("./usage.mjs").Usage, kind?: "timeout" | "error"}} [details]
+   *   `usage` is what the run used before it failed. `kind` tells a timeout from other failures.
+   */
+  constructor(message, details = {}) {
+    super(message);
+    this.usage = details.usage;
+    this.kind = details.kind ?? "error";
+  }
+}
 
 /**
  * @param {string} stdout
@@ -175,11 +186,14 @@ export function runOpencode(options) {
       finish(reject, new OpenCodeError(redact(error.message))),
     );
     child.on("close", (code) => {
+      // A failed run still used steps and tokens: keep them for the report.
+      const usage = parseUsage(stdout);
       if (timedOut) {
         finish(
           reject,
           new OpenCodeError(
             `OpenCode timed out after ${options.timeoutSeconds} seconds`,
+            { usage, kind: "timeout" },
           ),
         );
         return;
@@ -189,16 +203,15 @@ export function runOpencode(options) {
           reject,
           new OpenCodeError(
             `OpenCode exited with code ${code}: ${redact(stderr.trim().slice(-500))}`,
+            { usage },
           ),
         );
         return;
       }
       try {
-        finish(resolve, {
-          text: parseOpencodeEvents(stdout),
-          usage: parseUsage(stdout),
-        });
+        finish(resolve, { text: parseOpencodeEvents(stdout), usage });
       } catch (error) {
+        if (error instanceof OpenCodeError) error.usage = usage;
         finish(reject, error);
       }
     });

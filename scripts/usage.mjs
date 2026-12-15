@@ -7,6 +7,7 @@
  *   cacheRead: number,
  *   cacheWrite: number,
  *   cost: number,
+ *   tools: Record<string, number>,
  * }} Usage
  */
 
@@ -22,6 +23,7 @@ export function emptyUsage() {
     cacheRead: 0,
     cacheWrite: 0,
     cost: 0,
+    tools: {},
   };
 }
 
@@ -51,6 +53,14 @@ export function parseUsage(stdout) {
     } catch {
       continue;
     }
+    if (
+      event?.type === "tool_use" &&
+      typeof event.part?.tool === "string" &&
+      /^[\w.-]{1,40}$/.test(event.part.tool)
+    ) {
+      usage.tools[event.part.tool] = (usage.tools[event.part.tool] ?? 0) + 1;
+      continue;
+    }
     if (event?.type !== "step_finish" || typeof event.part !== "object")
       continue;
     const tokens = event.part?.tokens;
@@ -73,6 +83,7 @@ export function parseUsage(stdout) {
  */
 export function formatUsageLine(usage, durationSeconds) {
   const parts = [
+    `${usage.steps} steps`,
     `${usage.input} input tokens`,
     `${usage.output} output tokens`,
     `${usage.reasoning} reasoning tokens`,
@@ -85,14 +96,90 @@ export function formatUsageLine(usage, durationSeconds) {
 }
 
 /**
- * @param {{model: string, usage: Usage, durationSeconds: number}} options
+ * @typedef {{files: number, added: number, removed: number, bytes: number}} DiffStats
+ */
+
+/**
+ * Why the model run ended.
+ * - `completed`: the model answered by itself.
+ * - `step-limit`: the `max-steps` limit made the model answer without tools.
+ * - `timeout`: the run hit `timeout-seconds` and was killed.
+ * - `error`: the CLI failed.
+ * @param {{usage: Usage, maxSteps?: number, failure?: "timeout" | "error"}} options
+ * @returns {"completed" | "step-limit" | "timeout" | "error"}
+ */
+export function stopReason(options) {
+  if (options.failure) return options.failure;
+  if (options.maxSteps && options.usage.steps >= options.maxSteps) {
+    return "step-limit";
+  }
+  return "completed";
+}
+
+/**
+ * @param {Record<string, number>} tools
+ * @returns {string}
+ */
+export function formatTools(tools) {
+  const entries = Object.entries(tools).sort(
+    (a, b) => b[1] - a[1] || a[0].localeCompare(b[0]),
+  );
+  return entries.length === 0
+    ? "none"
+    : entries.map(([name, calls]) => `${name} ${calls}`).join(", ");
+}
+
+/**
+ * @param {DiffStats} diff
+ * @returns {string}
+ */
+function formatDiff(diff) {
+  return `${diff.files} files, +${diff.added} -${diff.removed}, ${diff.bytes} bytes`;
+}
+
+/**
+ * @param {{
+ *   usage: Usage,
+ *   stopReason: string,
+ *   diff?: DiffStats,
+ *   setupSeconds?: number,
+ *   modelSeconds?: number,
+ * }} options
+ * @returns {string}
+ */
+export function formatRunLine(options) {
+  const parts = [`stop reason ${options.stopReason}`];
+  if (options.diff) parts.push(`diff ${formatDiff(options.diff)}`);
+  parts.push(`tools ${formatTools(options.usage.tools)}`);
+  if (options.setupSeconds !== undefined) {
+    parts.push(`setup ${options.setupSeconds}s`);
+  }
+  if (options.modelSeconds !== undefined) {
+    parts.push(`model ${options.modelSeconds}s`);
+  }
+  return `opencode-pr-review: run: ${parts.join(", ")}`;
+}
+
+/**
+ * @param {{
+ *   model: string,
+ *   usage: Usage,
+ *   durationSeconds: number,
+ *   stopReason?: string,
+ *   diff?: DiffStats,
+ *   setupSeconds?: number,
+ *   maxSteps?: number,
+ * }} options
  * @returns {string}
  */
 export function renderUsageSummary(options) {
   const { usage } = options;
   const rows = [
     ["Model", options.model],
-    ["Steps", usage.steps],
+    [
+      "Steps",
+      options.maxSteps ? `${usage.steps} of ${options.maxSteps}` : usage.steps,
+    ],
     ["Input tokens", usage.input],
     ["Output tokens", usage.output],
     ["Reasoning tokens", usage.reasoning],
@@ -101,6 +188,12 @@ export function renderUsageSummary(options) {
     ["Cost", usage.cost],
     ["Duration (seconds)", options.durationSeconds],
   ];
+  if (options.stopReason) rows.push(["Stop reason", options.stopReason]);
+  if (options.diff) rows.push(["Diff", formatDiff(options.diff)]);
+  rows.push(["Tool calls", formatTools(usage.tools)]);
+  if (options.setupSeconds !== undefined) {
+    rows.push(["Setup command (seconds)", options.setupSeconds]);
+  }
   return [
     "### OpenCode review usage",
     "",

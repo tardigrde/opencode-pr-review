@@ -1,0 +1,30 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended"],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "The OpenCode CLI version that the action installs by default",
+      "managerFilePatterns": [
+        "/^action\\.yml$/",
+        "/^scripts/inputs\\.mjs$/",
+        "/^README\\.md$/"
+      ],
+      "matchStrings": [
+        "opencode-version:[\\s\\S]*?default: \"(?<currentValue>\\d+\\.\\d+\\.\\d+)\"",
+        "opencodeVersion: \"(?<currentValue>\\d+\\.\\d+\\.\\d+)\"",
+        "\\| `opencode-version`\\s*\\| `(?<currentValue>\\d+\\.\\d+\\.\\d+)`"
+      ],
+      "depNameTemplate": "@opencode/cli",
+      "datasourceTemplate": "npm"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "A new default CLI version changes what users run, so it needs a release",
+      "matchDepNames": ["@opencode/cli"],
+      "semanticCommitType": "fix",
+      "semanticCommitScope": "opencode"
+    }
+  ]
+}

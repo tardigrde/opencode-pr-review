@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, describe, test } from "node:test";
 import {
   buildChildEnv,
+  OpenCodeError,
   parseOpencodeEvents,
   runOpencode,
 } from "../scripts/run-opencode.mjs";
@@ -122,5 +123,53 @@ process.stdin.on("end", () => {
   test("fails on a non-zero exit", async () => {
     const bin = fakeBin(`process.stderr.write("broken"); process.exit(2);`);
     await assert.rejects(() => runOpencode(options(bin)), /code 2/);
+  });
+
+  test("a timeout keeps the usage of the partial run", async () => {
+    const bin = fakeBin(`
+      console.log(JSON.stringify({type:"tool_use",part:{tool:"read"}}));
+      console.log(JSON.stringify({type:"step_finish",part:{reason:"tool-calls",tokens:{input:7,output:2}}}));
+      setTimeout(() => {}, 60000);
+    `);
+    await assert.rejects(
+      () => runOpencode({ ...options(bin), timeoutSeconds: 1 }),
+      (error) => {
+        assert.ok(error instanceof OpenCodeError);
+        assert.equal(error.kind, "timeout");
+        assert.equal(error.usage.steps, 1);
+        assert.equal(error.usage.input, 7);
+        assert.deepEqual(error.usage.tools, { read: 1 });
+        return true;
+      },
+    );
+  });
+
+  test("a failed exit keeps the usage and is an error", async () => {
+    const bin = fakeBin(`
+      console.log(JSON.stringify({type:"step_finish",part:{reason:"stop",tokens:{input:3}}}));
+      process.exit(3);
+    `);
+    await assert.rejects(
+      () => runOpencode(options(bin)),
+      (error) => {
+        assert.equal(error.kind, "error");
+        assert.equal(error.usage.steps, 1);
+        return true;
+      },
+    );
+  });
+
+  test("an answer error keeps the usage", async () => {
+    const bin = fakeBin(`
+      console.log(JSON.stringify({type:"step_finish",part:{reason:"length",tokens:{input:3}}}));
+    `);
+    await assert.rejects(
+      () => runOpencode(options(bin)),
+      (error) => {
+        assert.match(error.message, /stopped early/);
+        assert.equal(error.usage.input, 3);
+        return true;
+      },
+    );
   });
 });

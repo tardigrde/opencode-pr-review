@@ -132,6 +132,33 @@ export function parsePatch(text, _filePath) {
 }
 
 /**
+ * Size of a unified diff, for the run report.
+ * @param {string} text
+ * @returns {import("./usage.mjs").DiffStats}
+ */
+export function diffStats(text) {
+  let files = 0;
+  let added = 0;
+  let removed = 0;
+  // The "+++" and "---" file headers come before the first hunk. Content
+  // that starts with "++" inside a hunk is still an added line.
+  let inHunk = false;
+  for (const line of text.split("\n")) {
+    if (line.startsWith("diff --git ")) {
+      files += 1;
+      inHunk = false;
+    } else if (line.startsWith("@@")) {
+      inHunk = true;
+    } else if (inHunk && line.startsWith("+")) {
+      added += 1;
+    } else if (inHunk && line.startsWith("-")) {
+      removed += 1;
+    }
+  }
+  return { files, added, removed, bytes: Buffer.byteLength(text) };
+}
+
+/**
  * @param {string} text
  * @returns {{map: Map<string, Set<number>>, binaryFiles: Set<string>}}
  */

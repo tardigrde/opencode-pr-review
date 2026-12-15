@@ -112,6 +112,7 @@ export function sanitizeWorkspace(options) {
  *   workspace: string,
  *   model: string,
  *   allowShell?: boolean,
+ *   maxSteps?: number,
  *   provider?: {baseUrl: string, apiKey: string},
  * }} options
  * @returns {string}
@@ -186,6 +187,8 @@ export function buildOpenCodeConfig(options) {
       "pr-reviewer": {
         description: "Read-only pull request reviewer",
         mode: "primary",
+        // At the limit OpenCode makes the model answer without tools.
+        ...(options.maxSteps ? { steps: options.maxSteps } : {}),
         prompt: options.allowShell
           ? "You are a code review agent. Follow the user message. You may run commands to prove a finding. Never edit tracked files. Return only the requested JSON."
           : "You are a code review agent. Follow the user message. Return only the requested JSON. Never edit files or run commands.",
@@ -196,7 +199,7 @@ export function buildOpenCodeConfig(options) {
 
 /**
  * Create an isolated working tree and config for one review.
- * @param {{workspace: string, model: string}} options
+ * @param {{workspace: string, model: string, maxSteps?: number}} options
  */
 export function createSandbox(options) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-pr-review-"));
@@ -227,6 +230,7 @@ export function createSandbox(options) {
   const configContent = buildOpenCodeConfig({
     workspace,
     model: options.model,
+    ...(options.maxSteps ? { maxSteps: options.maxSteps } : {}),
   });
 
   return {

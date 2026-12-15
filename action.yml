@@ -39,9 +39,13 @@ inputs:
     required: false
     default: "300000"
   timeout-seconds:
-    description: OpenCode child timeout in seconds
+    description: OpenCode child timeout in seconds (60 to 3600)
     required: false
-    default: "1500"
+    default: "1800"
+  max-steps:
+    description: Optional step limit for the model (1 to 1000). At the limit the model must answer without tools. Empty means no limit.
+    required: false
+    default: ""
   dry-run:
     description: Print the payload and do not post
     required: false
@@ -53,7 +57,7 @@ inputs:
   opencode-version:
     description: Exact OpenCode CLI version
     required: false
-    default: "2.3.2"
+    default: "2.5.1"
   reviewer-id:
     description: Reviewer name. Markers, duplicate checks, and force work per id, so parallel reviewers do not skip each other
     required: false
@@ -136,6 +140,12 @@ outputs:
   duration-seconds:
     description: Seconds the model run took, or 0 when the run was skipped
     value: ${{ steps.review.outputs.duration_seconds }}
+  steps:
+    description: Number of model steps (agentic iterations), or 0 when the run was skipped
+    value: ${{ steps.review.outputs.steps }}
+  stop-reason:
+    description: Why the model run ended (completed, step-limit, timeout or error), or empty when the run was skipped
+    value: ${{ steps.review.outputs.stop_reason }}
   model:
     description: The model used
     value: ${{ steps.review.outputs.model }}
@@ -181,6 +191,7 @@ runs:
         INPUT_SEVERITY_THRESHOLD: ${{ inputs.severity-threshold }}
         INPUT_MAX_DIFF_BYTES: ${{ inputs.max-diff-bytes }}
         INPUT_TIMEOUT_SECONDS: ${{ inputs.timeout-seconds }}
+        INPUT_MAX_STEPS: ${{ inputs.max-steps }}
         INPUT_DRY_RUN: ${{ inputs.dry-run }}
         INPUT_FORCE: ${{ inputs.force }}
         INPUT_OPENCODE_VERSION: ${{ inputs.opencode-version }}

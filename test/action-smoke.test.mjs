@@ -48,6 +48,18 @@ process.stdin.on("end", () => {
   return file;
 }
 
+/** A fake CLI that runs the given Node code instead of the default reply. */
+function fakeOpencodeScript(body) {
+  const dir = tempDir("opencode-pr-review-fake-");
+  const file = path.join(dir, "opencode");
+  fs.writeFileSync(
+    file,
+    `#!/usr/bin/env node\nprocess.stdin.resume();\nprocess.stdin.on("end", () => {\n${body}\n});\n`,
+  );
+  fs.chmodSync(file, 0o755);
+  return file;
+}
+
 function makeRepo() {
   const dir = tempDir("opencode-pr-review-action-");
   git(dir, ["init", "-q", "-b", "main"]);
@@ -316,6 +328,99 @@ test("post none writes the findings file and posts nothing", async () => {
   const summary = fs.readFileSync(summaryPath, "utf8");
   assert.match(summary, /## OpenCode review: security/);
   assert.match(summary, /1 high\. Details are in the findings file\./);
+});
+
+/** Run main() on the one-file test repo; returns what the tests check. */
+async function runPostNone(extraEnv) {
+  const { dir, baseSha, headSha } = makeRepo();
+  const github = await fakeGitHub(headSha, [
+    { filename: "f.js", patch: "@@ -1,0 +2 @@\n+bug();" },
+  ]);
+  const outputPath = path.join(tempDir("opencode-pr-review-output-"), "out");
+  fs.writeFileSync(outputPath, "");
+  const runnerTemp = tempDir("opencode-pr-review-temp-");
+  const summaryPath = path.join(runnerTemp, "summary.md");
+  Object.assign(process.env, {
+    GITHUB_STEP_SUMMARY: summaryPath,
+    GITHUB_EVENT_NAME: "pull_request",
+    GITHUB_REPOSITORY: "owner/repo",
+    GITHUB_EVENT_PATH: pullEvent(headSha, baseSha),
+    GITHUB_WORKSPACE: dir,
+    GITHUB_API_URL: github.url,
+    GITHUB_OUTPUT: outputPath,
+    RUNNER_TEMP: runnerTemp,
+    INPUT_OPENCODE_API_KEY: "oc_test_key",
+    INPUT_GITHUB_TOKEN: "gh_test_token",
+    INPUT_POST: "none",
+    ...extraEnv,
+  });
+  let result;
+  try {
+    result = await main().then(
+      (code) => ({ code }),
+      (error) => ({ error }),
+    );
+  } finally {
+    await github.close();
+  }
+  return {
+    ...result,
+    output: fs.readFileSync(outputPath, "utf8"),
+    summary: fs.existsSync(summaryPath)
+      ? fs.readFileSync(summaryPath, "utf8")
+      : "",
+    file: path.join(runnerTemp, "opencode-pr-review", "findings-default.json"),
+  };
+}
+
+const STEP =
+  'JSON.stringify({type:"step_finish",part:{reason:"tool-calls",tokens:{input:5,output:1}}})';
+
+test("a run that used all its steps says so", async () => {
+  const bin = fakeOpencodeScript(`
+    const finding = {path:"f.js",line:2,severity:"high",title:"Bug",problem:"It fails.",fix:"Fix it."};
+    console.log(JSON.stringify({type:"tool_use",part:{tool:"read"}}));
+    console.log(${STEP});
+    console.log(${STEP});
+    console.log(JSON.stringify({type:"text",part:{text:JSON.stringify({findings:[finding]})}}));
+  `);
+  const run = await runPostNone({ OPENCODE_BIN: bin, INPUT_MAX_STEPS: "2" });
+  assert.equal(run.code, 0);
+  assert.match(run.output, /steps=2/);
+  assert.match(run.output, /stop_reason=step-limit/);
+  assert.match(run.summary, /\| Steps \| 2 of 2 \|/);
+  assert.match(run.summary, /\| Stop reason \| step-limit \|/);
+  assert.match(run.summary, /\| Tool calls \| read 1 \|/);
+  assert.match(run.summary, /\| Diff \| 1 files, \+1 -0, \d+ bytes \|/);
+  assert.match(run.summary, /limit of 2 steps/);
+  const record = JSON.parse(fs.readFileSync(run.file, "utf8"));
+  assert.equal(record.stopReason, "step-limit");
+  assert.equal(record.diff.files, 1);
+  assert.equal(record.usage.steps, 2);
+  assert.deepEqual(record.usage.tools, { read: 1 });
+});
+
+test("a run under its step limit is completed", async () => {
+  const run = await runPostNone({
+    OPENCODE_BIN: fakeOpencode(),
+    INPUT_MAX_STEPS: "5",
+  });
+  assert.equal(run.code, 0);
+  assert.match(run.output, /stop_reason=completed/);
+  assert.doesNotMatch(run.summary, /limit of/);
+});
+
+test("a failed model run still reports its usage", async () => {
+  const bin = fakeOpencodeScript(`
+    console.log(${STEP});
+    process.exit(3);
+  `);
+  const run = await runPostNone({ OPENCODE_BIN: bin });
+  assert.match(String(run.error?.message), /exited with code 3/);
+  assert.match(run.output, /steps=1/);
+  assert.match(run.output, /input_tokens=5/);
+  assert.match(run.output, /stop_reason=error/);
+  assert.match(run.summary, /\| Stop reason \| error \|/);
 });
 
 test("a skip record names the PR and the SHAs", async () => {

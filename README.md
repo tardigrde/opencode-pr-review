@@ -104,10 +104,11 @@ with a small environment allowlist and disables project config and plugins.
 | `max-findings`        | `20`                              | Integer `1..100`                                   |
 | `severity-threshold`  | `medium`                          | `high`, `medium`, or `low`                         |
 | `max-diff-bytes`      | `300000`                          | Maximum UTF-8 diff size. A larger diff is skipped  |
-| `timeout-seconds`     | `1500`                            | OpenCode child timeout                             |
+| `timeout-seconds`     | `1800`                            | OpenCode child timeout, from 60 to 3600            |
+| `max-steps`           | none                              | Optional step limit for the model, from 1 to 1000  |
 | `dry-run`             | `false`                           | Print the payload and do not post                  |
 | `force`               | `false`                           | Post even when a review marker exists at this head |
-| `opencode-version`    | `2.3.2`                           | Exact OpenCode CLI version                         |
+| `opencode-version`    | `2.5.1`                           | Exact OpenCode CLI version                         |
 | `reviewer-id`         | `default`                         | Reviewer name; markers and `force` work per id     |
 | `focus`               | empty                             | Extra focus for this reviewer                      |
 | `post`                | `review`                          | `review` posts; `none` writes only the JSON file   |
@@ -125,23 +126,49 @@ with a small environment allowlist and disables project config and plugins.
 
 ## Outputs
 
-| Output             | Meaning                                                           |
-| ------------------ | ----------------------------------------------------------------- |
-| `findings`         | Inline comments in the review, or the would-post count in dry-run |
-| `review-id`        | Review id when posted; empty for dry-run and skip                 |
-| `posted`           | `true` when a review was posted                                   |
-| `skipped`          | `true` when the run was skipped                                   |
-| `omitted`          | Findings dropped or truncated by validation                       |
-| `input-tokens`     | Input tokens used by the model run; `0` when skipped              |
-| `output-tokens`    | Output tokens used by the model run; `0` when skipped             |
-| `duration-seconds` | Seconds the model run took; `0` when skipped                      |
-| `model`            | The model used                                                    |
-| `findings-file`    | Path of the JSON file with this reviewer's findings               |
+| Output             | Meaning                                                             |
+| ------------------ | ------------------------------------------------------------------- |
+| `findings`         | Inline comments in the review, or the would-post count in dry-run   |
+| `review-id`        | Review id when posted; empty for dry-run and skip                   |
+| `posted`           | `true` when a review was posted                                     |
+| `skipped`          | `true` when the run was skipped                                     |
+| `omitted`          | Findings dropped or truncated by validation                         |
+| `input-tokens`     | Input tokens used by the model run; `0` when skipped                |
+| `output-tokens`    | Output tokens used by the model run; `0` when skipped               |
+| `duration-seconds` | Seconds the model run took; `0` when skipped                        |
+| `steps`            | Model steps (agentic iterations); `0` when skipped                  |
+| `stop-reason`      | `completed`, `step-limit`, `timeout` or `error`; empty when skipped |
+| `model`            | The model used                                                      |
+| `findings-file`    | Path of the JSON file with this reviewer's findings                 |
 
-Each run that calls the model also logs one `usage:` line and adds a usage
-table (model, tokens, cost, duration) to the job summary. The `cost` value is
-what OpenCode reports. It is `0` for flat-rate plans such as OpenCode Go, so use
-the token counts to track usage.
+Each run that calls the model also logs one `usage:` line and one `run:` line,
+and adds a usage table to the job summary. The `cost` value is what OpenCode
+reports. It is `0` for flat-rate plans such as OpenCode Go, so use the token
+counts to track usage.
+
+The report has:
+
+- steps, input, output, reasoning, cache-read and cache-write tokens, and cost;
+- the stop reason: `completed`, `step-limit`, `timeout` or `error`;
+- the size of the reviewed diff: files, added and removed lines, and bytes;
+- the number of tool calls for each tool, for example `read 40, glob 6`;
+- the time of the setup command (protected mode) and of the model run, and a
+  `timings:` log line with the time to post.
+
+A run that fails or times out reports the same data before the job fails. The
+findings file also has the stop reason, the diff size and the tool counts.
+
+### Time and step limits
+
+- `timeout-seconds` (default 1800) is a hard limit. At the limit the action kills
+  the model and the job fails. There is no review.
+- `max-steps` (no default) is a soft limit. At the limit OpenCode makes the
+  model answer without more tool calls, so you still get a review. The summary
+  of that review says it may be incomplete, and `stop-reason` is `step-limit`.
+
+To choose `max-steps`, look at `steps` and `stop-reason` of your last runs. A
+good value is about 1.5 times the highest number of steps that a normal run
+needs. Leave it empty if you prefer a longer run to a shorter review.
 
 ## Trust model
 

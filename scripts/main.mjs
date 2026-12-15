@@ -15,6 +15,7 @@ import {
   checkGitCredentials,
   collectDiff,
   DiffTooLargeError,
+  diffStats,
   isAncestor,
   parseGitHubFiles,
   readBaseFile,
@@ -38,11 +39,17 @@ import {
   shareCli,
 } from "./protected.mjs";
 import { buildPrompt } from "./build-prompt.mjs";
-import { runOpencode } from "./run-opencode.mjs";
+import { OpenCodeError, runOpencode } from "./run-opencode.mjs";
 import { extractJson, validateFindings } from "./parse-findings.mjs";
 import { renderComment, renderSummary } from "./render.mjs";
 import { findExistingReview, postReview } from "./post-review.mjs";
-import { emptyUsage, formatUsageLine, renderUsageSummary } from "./usage.mjs";
+import {
+  emptyUsage,
+  formatRunLine,
+  formatUsageLine,
+  renderUsageSummary,
+  stopReason,
+} from "./usage.mjs";
 
 const ZERO_OMITTED = {
   invalidAnchor: 0,
@@ -71,6 +78,8 @@ function setUsageOutputs(usage, durationSeconds = 0) {
   setOutput("input_tokens", usage.input);
   setOutput("output_tokens", usage.output);
   setOutput("duration_seconds", durationSeconds);
+  setOutput("steps", usage.steps);
+  setOutput("stop_reason", runInfo.stopReason);
 }
 
 /** What is known about the run so far; a skip record uses it. */
@@ -85,6 +94,8 @@ const runInfo = {
   baseSha: null,
   /** @type {string | null} */
   sinceSha: null,
+  /** Why the model run ended; empty when there was no model run. */
+  stopReason: "",
 };
 
 /**
@@ -437,27 +448,78 @@ export async function main() {
     sinceSha,
   });
 
+  const diff = diffStats(promptDiff);
+  const maxSteps = inputs.maxSteps;
   let modelText;
   let usage = emptyUsage();
+  /** @type {number | undefined} */
+  let setupSeconds;
   const startedAt = Date.now();
-  if (protectedMode) {
-    ({ text: modelText, usage } = await runProtected({
-      inputs,
-      workspace,
-      prompt,
-    }));
-  } else {
-    ({ text: modelText, usage } = await runDirect({
-      inputs,
-      workspace,
-      prompt,
-    }));
+  try {
+    /** @type {{text: string, usage: import("./usage.mjs").Usage, setupSeconds?: number}} */
+    const run = protectedMode
+      ? await runProtected({ inputs, workspace, prompt })
+      : await runDirect({ inputs, workspace, prompt });
+    ({ text: modelText, usage } = run);
+    setupSeconds = run.setupSeconds;
+  } catch (error) {
+    if (error instanceof OpenCodeError) {
+      // A failed run still used steps and tokens. Report them before it throws.
+      const failedUsage = error.usage ?? emptyUsage();
+      const failedSeconds = Math.round((Date.now() - startedAt) / 1000);
+      runInfo.stopReason = stopReason({
+        usage: failedUsage,
+        failure: error.kind,
+      });
+      console.log(formatUsageLine(failedUsage, failedSeconds));
+      console.log(
+        formatRunLine({
+          usage: failedUsage,
+          stopReason: runInfo.stopReason,
+          diff,
+        }),
+      );
+      writeStepSummary(
+        renderUsageSummary({
+          model: inputs.model,
+          usage: failedUsage,
+          durationSeconds: failedSeconds,
+          stopReason: runInfo.stopReason,
+          diff,
+          ...(maxSteps ? { maxSteps } : {}),
+        }),
+      );
+      setUsageOutputs(failedUsage, failedSeconds);
+    }
+    throw error;
   }
 
   const durationSeconds = Math.round((Date.now() - startedAt) / 1000);
+  const modelSeconds = durationSeconds - (setupSeconds ?? 0);
+  runInfo.stopReason = stopReason({
+    usage,
+    ...(maxSteps ? { maxSteps } : {}),
+  });
   console.log(formatUsageLine(usage, durationSeconds));
+  console.log(
+    formatRunLine({
+      usage,
+      stopReason: runInfo.stopReason,
+      diff,
+      ...(setupSeconds !== undefined ? { setupSeconds } : {}),
+      modelSeconds,
+    }),
+  );
   writeStepSummary(
-    renderUsageSummary({ model: inputs.model, usage, durationSeconds }),
+    renderUsageSummary({
+      model: inputs.model,
+      usage,
+      durationSeconds,
+      stopReason: runInfo.stopReason,
+      diff,
+      ...(setupSeconds !== undefined ? { setupSeconds } : {}),
+      ...(maxSteps ? { maxSteps } : {}),
+    }),
   );
 
   const raw = extractJson(modelText);
@@ -468,13 +530,21 @@ export async function main() {
     maxFindings: inputs.maxFindings,
   });
 
-  return deliver(context, {
+  const postStart = Date.now();
+  const code = await deliver(context, {
     findings: validation.findings,
     omitted: validation.omitted,
     truncated: validation.truncated,
     usage,
     durationSeconds,
+    stopReason: runInfo.stopReason,
+    diff,
+    ...(maxSteps ? { maxSteps } : {}),
   });
+  console.log(
+    `opencode-pr-review: timings: ${setupSeconds !== undefined ? `setup ${setupSeconds}s, ` : ""}model ${modelSeconds}s, post ${Math.round((Date.now() - postStart) / 1000)}s`,
+  );
+  return code;
 }
 
 /**
@@ -497,7 +567,11 @@ function opencodeBin() {
  * @param {{inputs: ReturnType<typeof readInputs>, workspace: string, prompt: string}} options
  */
 async function runDirect({ inputs, workspace, prompt }) {
-  const sandbox = createSandbox({ workspace, model: inputs.model });
+  const sandbox = createSandbox({
+    workspace,
+    model: inputs.model,
+    ...(inputs.maxSteps ? { maxSteps: inputs.maxSteps } : {}),
+  });
   try {
     return await runOpencode({
       bin: opencodeBin(),
@@ -542,9 +616,11 @@ async function runProtected({ inputs, workspace, prompt }) {
     });
     cli = shareCli(opencodeBin(), { copy: !process.env.OPENCODE_BIN });
     // Before the proxy starts: setup code cannot reach the model.
+    const setupStart = Date.now();
     if (inputs.setupCommand) {
       runSetupCommand({ user, sandbox, command: inputs.setupCommand });
     }
+    const setupSeconds = Math.round((Date.now() - setupStart) / 1000);
     let baseUrl = inputs.apiBaseUrl;
     let token = inputs.apiToken;
     if (!baseUrl) {
@@ -556,7 +632,7 @@ async function runProtected({ inputs, workspace, prompt }) {
       baseUrl = proxy.baseUrl;
       token = proxy.token;
     }
-    return await runOpencode({
+    const result = await runOpencode({
       bin: cli.bin,
       model: inputs.model,
       prompt,
@@ -564,6 +640,7 @@ async function runProtected({ inputs, workspace, prompt }) {
         workspace: sandbox.workspace,
         model: inputs.model,
         allowShell: inputs.allowShell,
+        ...(inputs.maxSteps ? { maxSteps: inputs.maxSteps } : {}),
         provider: { baseUrl, apiKey: token },
       }),
       apiKey: token,
@@ -576,6 +653,7 @@ async function runProtected({ inputs, workspace, prompt }) {
       timeoutSeconds: inputs.timeoutSeconds,
       runAs: user,
     });
+    return { ...result, setupSeconds };
   } finally {
     await proxy?.close();
     cli?.cleanup();
@@ -619,6 +697,9 @@ export function intersectLines(left, right) {
  *   truncated: number,
  *   usage: import("./usage.mjs").Usage,
  *   durationSeconds: number,
+ *   stopReason?: string,
+ *   diff?: import("./usage.mjs").DiffStats,
+ *   maxSteps?: number,
  *   noAddedLines?: boolean,
  * }} review
  */
@@ -638,6 +719,9 @@ async function deliver(context, review) {
     reviewerId: inputs.reviewerId,
     sinceSha: context.sinceSha,
     posted: inputs.post === "review",
+    ...(review.stopReason === "step-limit" && review.maxSteps
+      ? { stepLimit: review.maxSteps }
+      : {}),
   });
 
   const record = {
@@ -650,6 +734,8 @@ async function deliver(context, review) {
     sinceSha: context.sinceSha || null,
     skipped: false,
     durationSeconds: review.durationSeconds,
+    stopReason: review.stopReason ?? null,
+    diff: review.diff ?? null,
     usage: review.usage,
     omitted: review.omitted,
     findings: findings.map((finding) => ({
