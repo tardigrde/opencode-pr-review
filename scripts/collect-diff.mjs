@@ -5,12 +5,24 @@ export class DiffError extends Error {}
 export class DiffTooLargeError extends DiffError {}
 
 /**
+ * Every git call of the action turns off repository-controlled code paths.
+ * The action never runs git in the agent's workspace; these flags are the
+ * second layer.
+ */
+export const GIT_SAFETY = [
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "core.hooksPath=/dev/null",
+];
+
+/**
  * @param {string[]} args
  * @param {string} cwd
  * @returns {string}
  */
 function git(args, cwd) {
-  return execFileSync("git", ["-C", cwd, ...args], {
+  return execFileSync("git", [...GIT_SAFETY, "-C", cwd, ...args], {
     encoding: "utf8",
     maxBuffer: 20 * 1024 * 1024,
   });
@@ -220,6 +232,7 @@ export function parseGitHubFiles(files) {
 export async function collectDiff(options) {
   const { workspace, baseSha, headSha, maxBytes } = options;
   const args = [
+    ...GIT_SAFETY,
     "-c",
     "core.quotepath=true",
     "-c",

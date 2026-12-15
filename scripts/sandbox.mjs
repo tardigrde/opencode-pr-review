@@ -108,7 +108,12 @@ export function sanitizeWorkspace(options) {
 
 /**
  * Build the inline OpenCode config. Project config is disabled separately.
- * @param {{workspace: string, model: string}} options
+ * @param {{
+ *   workspace: string,
+ *   model: string,
+ *   allowShell?: boolean,
+ *   provider?: {baseUrl: string, apiKey: string},
+ * }} options
  * @returns {string}
  */
 export function buildOpenCodeConfig(options) {
@@ -136,24 +141,42 @@ export function buildOpenCodeConfig(options) {
     resource: "**/.env.example",
     effect: "allow",
   });
+  if (options.allowShell) {
+    // Protected mode only: the agent is another unix user with no key, so it
+    // may run commands to prove a finding. grep is safe for the same reason.
+    for (const action of ["shell", "execute", "grep"]) {
+      permissions.push({ action, resource: "*", effect: "allow" });
+    }
+  }
   for (const action of [
-    "grep",
-    "shell",
+    ...(options.allowShell ? [] : ["grep", "shell", "execute"]),
     "edit",
     "webfetch",
     "websearch",
     "subagent",
     "question",
-    "execute",
     "skill",
     "browser",
   ]) {
     permissions.push({ action, resource: "*", effect: "deny" });
   }
 
+  const providerName = options.model.split("/")[0];
   return JSON.stringify({
     $schema: "https://opencode.ai/config.json",
     model: options.model,
+    ...(options.provider
+      ? {
+          provider: {
+            [providerName]: {
+              options: {
+                baseURL: options.provider.baseUrl,
+                apiKey: options.provider.apiKey,
+              },
+            },
+          },
+        }
+      : {}),
     default_agent: "pr-reviewer",
     update: "disable",
     instructions: [],
@@ -163,8 +186,9 @@ export function buildOpenCodeConfig(options) {
       "pr-reviewer": {
         description: "Read-only pull request reviewer",
         mode: "primary",
-        prompt:
-          "You are a code review agent. Follow the user message. Return only the requested JSON. Never edit files or run commands.",
+        prompt: options.allowShell
+          ? "You are a code review agent. Follow the user message. You may run commands to prove a finding. Never edit tracked files. Return only the requested JSON."
+          : "You are a code review agent. Follow the user message. Return only the requested JSON. Never edit files or run commands.",
       },
     },
   });

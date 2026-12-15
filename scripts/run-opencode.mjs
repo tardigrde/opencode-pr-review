@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { asUserArgs, killUser } from "./protected.mjs";
 import { redact } from "./redact.mjs";
 import { parseUsage } from "./usage.mjs";
 
@@ -93,33 +94,46 @@ export function buildChildEnv(options) {
  *   cache: string,
  *   configDir: string,
  *   timeoutSeconds: number,
+ *   runAs?: string,
  * }} options
  * @returns {Promise<{text: string, usage: import("./usage.mjs").Usage}>}
  */
 export function runOpencode(options) {
   const env = buildChildEnv(options);
+  const args = [
+    "run",
+    "--standalone",
+    "--archived",
+    "--agent",
+    "pr-reviewer",
+    "--model",
+    options.model,
+    "--format",
+    "json",
+  ];
 
   return new Promise((resolve, reject) => {
-    const child = spawn(
-      options.bin,
-      [
-        "run",
-        "--standalone",
-        "--archived",
-        "--agent",
-        "pr-reviewer",
-        "--model",
-        options.model,
-        "--format",
-        "json",
-      ],
-      {
-        cwd: options.runDir,
-        env,
-        stdio: ["pipe", "pipe", "pipe"],
-        detached: true,
-      },
-    );
+    // In protected mode the model runs as another unix user, in its own
+    // workspace. The runner only reads its stdout; it never reads a file the
+    // agent can write.
+    const child = options.runAs
+      ? spawn(
+          "sudo",
+          asUserArgs({
+            user: options.runAs,
+            cwd: options.runDir,
+            env,
+            timeoutSeconds: options.timeoutSeconds + 5,
+            command: [options.bin, ...args],
+          }),
+          { stdio: ["pipe", "pipe", "pipe"], detached: true },
+        )
+      : spawn(options.bin, args, {
+          cwd: options.runDir,
+          env,
+          stdio: ["pipe", "pipe", "pipe"],
+          detached: true,
+        });
 
     let stdout = "";
     let stderr = "";
@@ -134,6 +148,7 @@ export function runOpencode(options) {
     };
 
     const kill = () => {
+      if (options.runAs) killUser(options.runAs);
       try {
         process.kill(-child.pid, "SIGKILL");
       } catch {
@@ -188,6 +203,8 @@ export function runOpencode(options) {
       }
     });
 
+    // The child may exit before it reads the prompt; that is a failed run.
+    child.stdin.on("error", () => {});
     child.stdin.end(options.prompt);
   });
 }
