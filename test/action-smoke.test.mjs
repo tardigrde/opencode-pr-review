@@ -315,7 +315,7 @@ test("post none writes the findings file and posts nothing", async () => {
   assert.equal(JSON.stringify(record).includes("oc_test_key"), false);
   const summary = fs.readFileSync(summaryPath, "utf8");
   assert.match(summary, /## OpenCode review: security/);
-  assert.match(summary, /1 high\. See inline comments\./);
+  assert.match(summary, /1 high\. Details are in the findings file\./);
 });
 
 test("a skip record names the PR and the SHAs", async () => {
@@ -389,4 +389,40 @@ test("since-sha reviews only the new commits", async () => {
   assert.equal(github.posted.comments.length, 0);
   assert.match(github.posted.body, /Incremental review of changes since/);
   assert.match(github.posted.body, /1 finding omitted \(1 invalid anchor\)/);
+});
+
+test("an early skip record names the PR from the event", async () => {
+  const eventPath = path.join(tempDir("opencode-pr-review-event-"), "e.json");
+  fs.writeFileSync(
+    eventPath,
+    JSON.stringify({
+      pull_request: {
+        number: 3,
+        draft: true,
+        user: { type: "User" },
+        head: { sha: "a".repeat(40), repo: { full_name: "owner/repo" } },
+        base: { sha: "b".repeat(40) },
+      },
+    }),
+  );
+  const outputPath = path.join(tempDir("opencode-pr-review-output-"), "out");
+  fs.writeFileSync(outputPath, "");
+  Object.assign(process.env, {
+    GITHUB_EVENT_NAME: "pull_request",
+    GITHUB_REPOSITORY: "owner/repo",
+    GITHUB_EVENT_PATH: eventPath,
+    GITHUB_OUTPUT: outputPath,
+    RUNNER_TEMP: tempDir("opencode-pr-review-temp-"),
+    INPUT_REVIEWER_ID: "data",
+  });
+  assert.equal(await main(), 0);
+  const output = fs.readFileSync(outputPath, "utf8");
+  const record = JSON.parse(
+    fs.readFileSync(/findings_file=(.*)/.exec(output)[1], "utf8"),
+  );
+  assert.equal(record.reviewer, "data");
+  assert.equal(record.skipped, true);
+  assert.equal(record.pullNumber, 3);
+  assert.equal(record.headSha, "a".repeat(40));
+  assert.equal(record.baseSha, "b".repeat(40));
 });

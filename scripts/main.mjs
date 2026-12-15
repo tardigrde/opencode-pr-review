@@ -207,6 +207,17 @@ export async function main() {
   runInfo.model = process.env.INPUT_MODEL ?? "";
 
   const event = readEvent();
+  // Name the PR in an early skip record when the event already has it.
+  const eventPull = event?.pull_request;
+  if (Number.isInteger(eventPull?.number))
+    runInfo.pullNumber = eventPull.number;
+  if (typeof eventPull?.head?.sha === "string")
+    runInfo.headSha = eventPull.head.sha;
+  if (typeof eventPull?.base?.sha === "string")
+    runInfo.baseSha = eventPull.base.sha;
+  const rawSince = process.env.INPUT_SINCE_SHA;
+  if (rawSince && /^[0-9a-f]{40}$/.test(rawSince)) runInfo.sinceSha = rawSince;
+
   const protectedMode = process.env.INPUT_MODE === "protected";
   if (!protectedMode) {
     // Direct mode skips a fork before it even reads the key.
@@ -601,6 +612,7 @@ async function deliver(context, review) {
     noAddedLines: review.noAddedLines,
     reviewerId: inputs.reviewerId,
     sinceSha: context.sinceSha,
+    posted: inputs.post === "review",
   });
 
   const record = {

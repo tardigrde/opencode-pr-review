@@ -144,6 +144,7 @@ export function parseMarker(line) {
  *   noAddedLines?: boolean,
  *   reviewerId?: string,
  *   sinceSha?: string,
+ *   posted?: boolean,
  * }} options
  * @returns {string}
  */
@@ -161,7 +162,11 @@ export function renderSummary(options) {
       : `## OpenCode review: ${reviewerId}`,
   ];
   if (parts.length > 0) {
-    lines.push(`${parts.join(", ")}. See inline comments.`);
+    lines.push(
+      options.posted === false
+        ? `${parts.join(", ")}. Details are in the findings file.`
+        : `${parts.join(", ")}. See inline comments.`,
+    );
   } else {
     lines.push("No actionable findings in this pass.");
   }
