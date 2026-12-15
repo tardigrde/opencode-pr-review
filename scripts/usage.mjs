@@ -44,6 +44,9 @@ function count(value) {
  */
 export function parseUsage(stdout) {
   const usage = emptyUsage();
+  // A Map, so a tool named "constructor" or "__proto__" counts like any other.
+  /** @type {Map<string, number>} */
+  const tools = new Map();
   for (const rawLine of stdout.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line) continue;
@@ -58,7 +61,7 @@ export function parseUsage(stdout) {
       typeof event.part?.tool === "string" &&
       /^[\w.-]{1,40}$/.test(event.part.tool)
     ) {
-      usage.tools[event.part.tool] = (usage.tools[event.part.tool] ?? 0) + 1;
+      tools.set(event.part.tool, (tools.get(event.part.tool) ?? 0) + 1);
       continue;
     }
     if (event?.type !== "step_finish" || typeof event.part !== "object")
@@ -73,6 +76,7 @@ export function parseUsage(stdout) {
     usage.cacheRead += count(tokens.cache?.read);
     usage.cacheWrite += count(tokens.cache?.write);
   }
+  usage.tools = Object.fromEntries(tools);
   return usage;
 }
 

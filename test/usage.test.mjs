@@ -45,6 +45,36 @@ describe("parseUsage", () => {
     });
   });
 
+  test("counts tools named like Object.prototype members", () => {
+    const tool = (name) =>
+      JSON.stringify({ type: "tool_use", part: { tool: name } });
+    const usage = parseUsage(
+      [
+        tool("constructor"),
+        tool("constructor"),
+        tool("__proto__"),
+        tool("toString"),
+      ].join("\n"),
+    );
+    assert.equal(Object.keys(usage.tools).length, 3);
+    assert.equal(
+      Object.getOwnPropertyDescriptor(usage.tools, "constructor")?.value,
+      2,
+    );
+    assert.equal(
+      Object.getOwnPropertyDescriptor(usage.tools, "__proto__")?.value,
+      1,
+    );
+    assert.equal(
+      Object.getOwnPropertyDescriptor(usage.tools, "toString")?.value,
+      1,
+    );
+    assert.equal(
+      formatRunLine({ usage, stopReason: "completed" }),
+      "opencode-pr-review: run: stop reason completed, tools constructor 2, __proto__ 1, toString 1",
+    );
+  });
+
   test("counts tool calls by tool name", () => {
     const tool = (name) =>
       JSON.stringify({ type: "tool_use", part: { tool: name } });

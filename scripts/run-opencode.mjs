@@ -13,6 +13,8 @@ export class OpenCodeError extends Error {
     super(message);
     this.usage = details.usage;
     this.kind = details.kind ?? "error";
+    /** Seconds the setup command took; set by protected mode. @type {number | undefined} */
+    this.setupSeconds = undefined;
   }
 }
 

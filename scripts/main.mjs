@@ -467,6 +467,8 @@ export async function main() {
       // A failed run still used steps and tokens. Report them before it throws.
       const failedUsage = error.usage ?? emptyUsage();
       const failedSeconds = Math.round((Date.now() - startedAt) / 1000);
+      const failedSetup = error.setupSeconds;
+      const failedModel = failedSeconds - (failedSetup ?? 0);
       runInfo.stopReason = stopReason({
         usage: failedUsage,
         failure: error.kind,
@@ -477,6 +479,8 @@ export async function main() {
           usage: failedUsage,
           stopReason: runInfo.stopReason,
           diff,
+          ...(failedSetup !== undefined ? { setupSeconds: failedSetup } : {}),
+          modelSeconds: failedModel,
         }),
       );
       writeStepSummary(
@@ -486,6 +490,7 @@ export async function main() {
           durationSeconds: failedSeconds,
           stopReason: runInfo.stopReason,
           diff,
+          ...(failedSetup !== undefined ? { setupSeconds: failedSetup } : {}),
           ...(maxSteps ? { maxSteps } : {}),
         }),
       );
@@ -632,27 +637,35 @@ async function runProtected({ inputs, workspace, prompt }) {
       baseUrl = proxy.baseUrl;
       token = proxy.token;
     }
-    const result = await runOpencode({
-      bin: cli.bin,
-      model: inputs.model,
-      prompt,
-      configContent: buildOpenCodeConfig({
-        workspace: sandbox.workspace,
+    /** @type {Awaited<ReturnType<typeof runOpencode>>} */
+    let result;
+    try {
+      result = await runOpencode({
+        bin: cli.bin,
         model: inputs.model,
-        allowShell: inputs.allowShell,
-        ...(inputs.maxSteps ? { maxSteps: inputs.maxSteps } : {}),
-        provider: { baseUrl, apiKey: token },
-      }),
-      apiKey: token,
-      runDir: sandbox.workspace,
-      home: sandbox.home,
-      config: sandbox.config,
-      data: sandbox.data,
-      cache: sandbox.cache,
-      configDir: sandbox.configDir,
-      timeoutSeconds: inputs.timeoutSeconds,
-      runAs: user,
-    });
+        prompt,
+        configContent: buildOpenCodeConfig({
+          workspace: sandbox.workspace,
+          model: inputs.model,
+          allowShell: inputs.allowShell,
+          ...(inputs.maxSteps ? { maxSteps: inputs.maxSteps } : {}),
+          provider: { baseUrl, apiKey: token },
+        }),
+        apiKey: token,
+        runDir: sandbox.workspace,
+        home: sandbox.home,
+        config: sandbox.config,
+        data: sandbox.data,
+        cache: sandbox.cache,
+        configDir: sandbox.configDir,
+        timeoutSeconds: inputs.timeoutSeconds,
+        runAs: user,
+      });
+    } catch (error) {
+      // The failure report needs the setup time too.
+      if (error instanceof OpenCodeError) error.setupSeconds = setupSeconds;
+      throw error;
+    }
     return { ...result, setupSeconds };
   } finally {
     await proxy?.close();
