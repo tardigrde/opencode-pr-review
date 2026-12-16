@@ -648,6 +648,7 @@ async function runProtected({ inputs, workspace, prompt }) {
           workspace: sandbox.workspace,
           model: inputs.model,
           allowShell: inputs.allowShell,
+          protectedMode: true,
           ...(inputs.maxSteps ? { maxSteps: inputs.maxSteps } : {}),
           provider: { baseUrl, apiKey: token },
         }),
