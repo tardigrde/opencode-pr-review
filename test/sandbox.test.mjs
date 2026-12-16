@@ -100,6 +100,32 @@ describe("sandbox", () => {
     assert.equal("steps" in without.agents["pr-reviewer"], false);
   });
 
+  test("gives a read-only reviewer search in protected mode only", () => {
+    const effect = (options) =>
+      JSON.parse(
+        buildOpenCodeConfig({ workspace: "/tmp/w", model: "m/x", ...options }),
+      )
+        .permissions.filter((rule) => rule.action === "grep")
+        .at(-1).effect;
+    assert.equal(effect({ protectedMode: true }), "allow");
+    assert.equal(effect({}), "deny");
+  });
+
+  test("lets the shell reviewer edit its throwaway copy for experiments", () => {
+    const config = JSON.parse(
+      buildOpenCodeConfig({
+        workspace: "/tmp/w",
+        model: "m/x",
+        allowShell: true,
+      }),
+    );
+    assert.match(config.agents["pr-reviewer"].prompt, /throwaway copy/);
+    assert.doesNotMatch(
+      config.agents["pr-reviewer"].prompt,
+      /Never edit tracked files/,
+    );
+  });
+
   test("builds a deny-all config with a dedicated agent", () => {
     const workspacePath = "/tmp/opencode-pr-review-workspace";
     const config = JSON.parse(

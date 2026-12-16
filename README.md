@@ -566,8 +566,9 @@ checkout, `.git` included, and may run commands.
   plugins, `AGENTS.md`, `CLAUDE.md`, MCP, skills, and secret files removed.
 - Disables project config and Claude compatibility.
 - Uses a child environment allowlist; no GitHub token, no action runtime token.
-- Denies grep, shell, edit, webfetch, websearch, subagent, and `execute`.
-  `grep` cannot be path-scoped, so the action removes it.
+- Denies shell, edit, webfetch, websearch, subagent, and `execute`.
+- Denies `grep` in direct mode, because it cannot be path-scoped. In protected
+  mode the key is out of the model's reach, so the model may search.
 - Validates findings against GitHub's own PR patch before posting.
 - Redacts secrets and refuses to post a rendered field that contains the key or
   token.

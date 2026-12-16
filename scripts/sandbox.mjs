@@ -112,6 +112,7 @@ export function sanitizeWorkspace(options) {
  *   workspace: string,
  *   model: string,
  *   allowShell?: boolean,
+ *   protectedMode?: boolean,
  *   maxSteps?: number,
  *   provider?: {baseUrl: string, apiKey: string},
  * }} options
@@ -148,9 +149,14 @@ export function buildOpenCodeConfig(options) {
     for (const action of ["shell", "execute", "grep"]) {
       permissions.push({ action, resource: "*", effect: "allow" });
     }
+  } else if (options.protectedMode) {
+    // Search for the read-only reviewer. grep cannot be path-scoped, so only
+    // where the key is out of the process's reach (another user, key proxy).
+    permissions.push({ action: "grep", resource: "*", effect: "allow" });
   }
   for (const action of [
-    ...(options.allowShell ? [] : ["grep", "shell", "execute"]),
+    ...(options.allowShell ? [] : ["shell", "execute"]),
+    ...(options.allowShell || options.protectedMode ? [] : ["grep"]),
     "edit",
     "webfetch",
     "websearch",
@@ -190,7 +196,7 @@ export function buildOpenCodeConfig(options) {
         // At the limit OpenCode makes the model answer without tools.
         ...(options.maxSteps ? { steps: options.maxSteps } : {}),
         prompt: options.allowShell
-          ? "You are a code review agent. Follow the user message. You may run commands to prove a finding. Never edit tracked files. Return only the requested JSON."
+          ? "You are a code review agent. Follow the user message. You may run commands to prove a finding. The checkout is a throwaway copy: you may change files in it with shell commands to run an experiment. Do not commit or push. Return only the requested JSON."
           : "You are a code review agent. Follow the user message. Return only the requested JSON. Never edit files or run commands.",
       },
     },
