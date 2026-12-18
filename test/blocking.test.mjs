@@ -42,7 +42,7 @@ describe("blocking findings", () => {
     );
   });
 
-  test("a finding that makes approval, a secret or a vault write more permissive blocks at any severity", () => {
+  test("a new finding that makes approval, a token, a secret or a vault write more permissive blocks at any severity", () => {
     for (const finding of [
       {
         severity: "low",
@@ -55,12 +55,45 @@ describe("blocking findings", () => {
         problem: "[new] oauth token is logged",
       },
       {
+        severity: "medium",
+        title: "Token leak",
+        problem: "[new] the token is logged",
+      },
+      {
         severity: "low",
         title: "Vault write",
         problem: "[new] writes a note outside the guard",
       },
     ]) {
       assert.equal(isBlockingFinding(finding), true, finding.title);
+    }
+  });
+
+  test("old findings and ordinary policy, denial or write wording do not block", () => {
+    for (const finding of [
+      {
+        severity: "medium",
+        title: "Update privacy policy link",
+        problem: "[new] copy is stale",
+      },
+      {
+        severity: "low",
+        title: "Fix approval dialog text",
+        problem: "[new] typo in the button label",
+      },
+      {
+        severity: "medium",
+        title: "The deny rule hides the real error",
+        problem: "[new] read-only user cannot allow; existing policy rejects",
+      },
+      {
+        severity: "high",
+        proven: true,
+        title: "Write bypasses approval",
+        problem: "[old] already on main",
+      },
+    ]) {
+      assert.equal(isBlockingFinding(finding), false, finding.title);
     }
   });
 });

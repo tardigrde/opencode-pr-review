@@ -175,4 +175,21 @@ describe("renderSummary", () => {
     });
     assert.match(notesOnly, /1 medium\. See the notes below\./);
   });
+
+  test("bounds the summary notes under the GitHub review-body limit", () => {
+    const note = "x".repeat(2000);
+    const body = renderSummary({
+      findings: [{ severity: "medium" }, { severity: "medium" }],
+      omitted: emptyOmitted,
+      truncated: 0,
+      headSha: head,
+      baseSha: base,
+      inlineCount: 0,
+      notes: Array.from({ length: 40 }, (_, index) => `${index}:${note}`),
+    });
+    assert.ok(body.length < 62_000);
+    assert.match(body, /more note/);
+    assert.match(body, /in the findings file\./);
+    assert.equal(body.trim().split("\n").at(-1), marker(head, base));
+  });
 });

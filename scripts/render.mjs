@@ -192,7 +192,23 @@ export function renderSummary(options) {
     lines.push("No actionable findings in this pass.");
   }
   if (notes.length > 0) {
-    lines.push("### Notes", ...notes);
+    // GitHub rejects a review body over 65,536 characters. Keep the summary
+    // well inside that and point to the findings file for the rest.
+    const limit = 60_000;
+    const kept = [];
+    let size = 0;
+    for (const note of notes) {
+      if (size + note.length > limit) break;
+      kept.push(note);
+      size += note.length;
+    }
+    const dropped = notes.length - kept.length;
+    lines.push("### Notes");
+    if (kept.length > 0) lines.push(...kept);
+    if (dropped > 0)
+      lines.push(
+        `${dropped} more note${dropped === 1 ? "" : "s"} in the findings file.`,
+      );
   }
   if (options.noAddedLines) lines.push("No added lines to review.");
   if (options.stepLimit) {
