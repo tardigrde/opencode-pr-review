@@ -135,6 +135,16 @@ export function parseMarker(line) {
 }
 
 /**
+ * A non-blocking finding rendered for the one summary comment, with its location.
+ * @param {any} finding
+ * @param {string} [reviewerId]
+ * @returns {string}
+ */
+export function renderNote(finding, reviewerId = DEFAULT_REVIEWER) {
+  return `\`${sanitizeInline(finding.path)}:${finding.line}\`\n\n${renderComment(finding, reviewerId)}`;
+}
+
+/**
  * @param {{
  *   findings: Array<{severity: string}>,
  *   omitted: Record<string, number>,
@@ -146,6 +156,8 @@ export function parseMarker(line) {
  *   sinceSha?: string,
  *   posted?: boolean,
  *   stepLimit?: number,
+ *   inlineCount?: number,
+ *   notes?: string[],
  * }} options
  * @returns {string}
  */
@@ -155,6 +167,8 @@ export function renderSummary(options) {
   const parts = ["high", "medium", "low"]
     .filter((severity) => counts[severity] > 0)
     .map((severity) => `${counts[severity]} ${severity}`);
+  const notes = options.notes ?? [];
+  const inlineCount = options.inlineCount ?? options.findings.length;
 
   const reviewerId = options.reviewerId ?? DEFAULT_REVIEWER;
   const lines = [
@@ -163,13 +177,22 @@ export function renderSummary(options) {
       : `## OpenCode review: ${reviewerId}`,
   ];
   if (parts.length > 0) {
-    lines.push(
-      options.posted === false
-        ? `${parts.join(", ")}. Details are in the findings file.`
-        : `${parts.join(", ")}. See inline comments.`,
-    );
+    if (options.posted === false) {
+      lines.push(`${parts.join(", ")}. Details are in the findings file.`);
+    } else if (inlineCount > 0 && notes.length > 0) {
+      lines.push(
+        `${parts.join(", ")}. Blocking findings are inline; notes are below.`,
+      );
+    } else if (notes.length > 0) {
+      lines.push(`${parts.join(", ")}. See the notes below.`);
+    } else {
+      lines.push(`${parts.join(", ")}. See inline comments.`);
+    }
   } else {
     lines.push("No actionable findings in this pass.");
+  }
+  if (notes.length > 0) {
+    lines.push("### Notes", ...notes);
   }
   if (options.noAddedLines) lines.push("No added lines to review.");
   if (options.stepLimit) {

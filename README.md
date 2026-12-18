@@ -5,20 +5,24 @@
 [![release](https://img.shields.io/github/v/release/tardigrde/opencode-pr-review)](https://github.com/tardigrde/opencode-pr-review/releases)
 
 Review a pull request with OpenCode Go and post one `COMMENT` review with inline
-findings. The review is advisory. It does not approve, request changes, merge,
-label, or assign.
+findings for blocking bugs and one summary comment for the rest. The review is
+advisory. It does not approve, request changes, merge, label, or assign.
 
 ## What it does
 
 - Checks out the PR head and collects the diff against the base.
 - Runs a read-only OpenCode review agent in a sanitized copy of the repository.
 - Validates each finding against the local diff and GitHub's PR patch.
-- Posts one GitHub review with a short summary and up to 20 inline comments.
+- Posts one GitHub review whose summary carries the non-blocking notes, with
+  inline threads only for blocking findings (up to 20).
 - Skips fork PRs, drafts, bot PRs, and duplicate runs at the same head.
 
-Each inline comment has a severity, a short title, the concrete problem, and a
-short fix. The action does not post a walkthrough, file table, poem, or long
-summary.
+A finding blocks when it is high, proven and not marked `[old]`, or when it
+makes an approval, token, secret or vault write more permissive. Blocking
+findings stay inline threads; every other finding goes into the one summary
+comment with its path and line, never into a review thread. Each comment has
+a severity, a short title, the concrete problem, and a short fix. The action
+does not post a walkthrough, file table, poem, or long summary.
 
 ## Quick start
 
@@ -126,20 +130,20 @@ with a small environment allowlist and disables project config and plugins.
 
 ## Outputs
 
-| Output             | Meaning                                                             |
-| ------------------ | ------------------------------------------------------------------- |
-| `findings`         | Inline comments in the review, or the would-post count in dry-run   |
-| `review-id`        | Review id when posted; empty for dry-run and skip                   |
-| `posted`           | `true` when a review was posted                                     |
-| `skipped`          | `true` when the run was skipped                                     |
-| `omitted`          | Findings dropped or truncated by validation                         |
-| `input-tokens`     | Input tokens used by the model run; `0` when skipped                |
-| `output-tokens`    | Output tokens used by the model run; `0` when skipped               |
-| `duration-seconds` | Seconds the model run took; `0` when skipped                        |
-| `steps`            | Model steps (agentic iterations); `0` when skipped                  |
-| `stop-reason`      | `completed`, `step-limit`, `timeout` or `error`; empty when skipped |
-| `model`            | The model used                                                      |
-| `findings-file`    | Path of the JSON file with this reviewer's findings                 |
+| Output             | Meaning                                                                    |
+| ------------------ | -------------------------------------------------------------------------- |
+| `findings`         | Blocking inline comments in the review, or the would-post count in dry-run |
+| `review-id`        | Review id when posted; empty for dry-run and skip                          |
+| `posted`           | `true` when a review was posted                                            |
+| `skipped`          | `true` when the run was skipped                                            |
+| `omitted`          | Findings dropped or truncated by validation                                |
+| `input-tokens`     | Input tokens used by the model run; `0` when skipped                       |
+| `output-tokens`    | Output tokens used by the model run; `0` when skipped                      |
+| `duration-seconds` | Seconds the model run took; `0` when skipped                               |
+| `steps`            | Model steps (agentic iterations); `0` when skipped                         |
+| `stop-reason`      | `completed`, `step-limit`, `timeout` or `error`; empty when skipped        |
+| `model`            | The model used                                                             |
+| `findings-file`    | Path of the JSON file with this reviewer's findings                        |
 
 Each run that calls the model also logs one `usage:` line and one `run:` line,
 and adds a usage table to the job summary. The `cost` value is what OpenCode

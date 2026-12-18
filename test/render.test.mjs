@@ -4,6 +4,7 @@ import {
   formatOmitted,
   marker,
   renderComment,
+  renderNote,
   renderSummary,
   sanitizeInline,
 } from "../scripts/render.mjs";
@@ -134,5 +135,44 @@ describe("renderSummary", () => {
     assert.match(body, /1 finding omitted \(1 invalid anchor\)\./);
     assert.match(body, /2 findings truncated\./);
     assert.equal(body.trim().split("\n").at(-1), marker(head, base));
+  });
+
+  test("renders non-blocking notes in the one summary comment and keeps the marker last", () => {
+    const note = renderNote({
+      path: "src/a.ts",
+      line: 7,
+      severity: "medium",
+      title: "Small note",
+      problem: "It is minor.",
+      fix: "Tidy it.",
+    });
+    assert.match(note, /^`src\/a\.ts:7`/);
+    assert.match(note, /\*\*Medium — Small note\*\*/);
+    const body = renderSummary({
+      findings: [{ severity: "high" }, { severity: "medium" }],
+      omitted: emptyOmitted,
+      truncated: 0,
+      headSha: head,
+      baseSha: base,
+      inlineCount: 1,
+      notes: [note],
+    });
+    assert.match(
+      body,
+      /1 high, 1 medium\. Blocking findings are inline; notes are below\./,
+    );
+    assert.match(body, /### Notes/);
+    assert.match(body, /`src\/a\.ts:7`/);
+    assert.equal(body.trim().split("\n").at(-1), marker(head, base));
+    const notesOnly = renderSummary({
+      findings: [{ severity: "medium" }],
+      omitted: emptyOmitted,
+      truncated: 0,
+      headSha: head,
+      baseSha: base,
+      inlineCount: 0,
+      notes: [note],
+    });
+    assert.match(notesOnly, /1 medium\. See the notes below\./);
   });
 });
