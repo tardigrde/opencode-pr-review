@@ -57,7 +57,7 @@ inputs:
   opencode-version:
     description: Exact OpenCode CLI version
     required: false
-    default: "2.5.1"
+    default: "2.6.4"
   reviewer-id:
     description: Reviewer name. Markers, duplicate checks, and force work per id, so parallel reviewers do not skip each other
     required: false
