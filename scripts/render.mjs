@@ -135,6 +135,16 @@ export function parseMarker(line) {
 }
 
 /**
+ * A non-blocking finding rendered for the one summary comment, with its location.
+ * @param {any} finding
+ * @param {string} [reviewerId]
+ * @returns {string}
+ */
+export function renderNote(finding, reviewerId = DEFAULT_REVIEWER) {
+  return `\`${sanitizeInline(finding.path)}:${finding.line}\`\n\n${renderComment(finding, reviewerId)}`;
+}
+
+/**
  * @param {{
  *   findings: Array<{severity: string}>,
  *   omitted: Record<string, number>,
@@ -146,6 +156,8 @@ export function parseMarker(line) {
  *   sinceSha?: string,
  *   posted?: boolean,
  *   stepLimit?: number,
+ *   inlineCount?: number,
+ *   notes?: string[],
  * }} options
  * @returns {string}
  */
@@ -155,6 +167,8 @@ export function renderSummary(options) {
   const parts = ["high", "medium", "low"]
     .filter((severity) => counts[severity] > 0)
     .map((severity) => `${counts[severity]} ${severity}`);
+  const notes = options.notes ?? [];
+  const inlineCount = options.inlineCount ?? options.findings.length;
 
   const reviewerId = options.reviewerId ?? DEFAULT_REVIEWER;
   const lines = [
@@ -163,13 +177,38 @@ export function renderSummary(options) {
       : `## OpenCode review: ${reviewerId}`,
   ];
   if (parts.length > 0) {
-    lines.push(
-      options.posted === false
-        ? `${parts.join(", ")}. Details are in the findings file.`
-        : `${parts.join(", ")}. See inline comments.`,
-    );
+    if (options.posted === false) {
+      lines.push(`${parts.join(", ")}. Details are in the findings file.`);
+    } else if (inlineCount > 0 && notes.length > 0) {
+      lines.push(
+        `${parts.join(", ")}. Blocking findings are inline; notes are below.`,
+      );
+    } else if (notes.length > 0) {
+      lines.push(`${parts.join(", ")}. See the notes below.`);
+    } else {
+      lines.push(`${parts.join(", ")}. See inline comments.`);
+    }
   } else {
     lines.push("No actionable findings in this pass.");
+  }
+  if (notes.length > 0) {
+    // GitHub rejects a review body over 65,536 characters. Keep the summary
+    // well inside that and point to the findings file for the rest.
+    const limit = 60_000;
+    const kept = [];
+    let size = 0;
+    for (const note of notes) {
+      if (size + note.length > limit) break;
+      kept.push(note);
+      size += note.length;
+    }
+    const dropped = notes.length - kept.length;
+    lines.push("### Notes");
+    if (kept.length > 0) lines.push(...kept);
+    if (dropped > 0)
+      lines.push(
+        `${dropped} more note${dropped === 1 ? "" : "s"} in the findings file.`,
+      );
   }
   if (options.noAddedLines) lines.push("No added lines to review.");
   if (options.stepLimit) {

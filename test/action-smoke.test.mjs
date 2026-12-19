@@ -191,7 +191,11 @@ test("action smoke test posts one inline finding", async () => {
     INPUT_GITHUB_TOKEN: "gh_test_token",
     INPUT_OPENCODE_VERSION: "2.3.2",
     INPUT_DRY_RUN: "false",
-    OPENCODE_BIN: fakeOpencode(),
+    OPENCODE_BIN: fakeOpencodeScript(`
+      const finding = {path:"f.js",line:2,severity:"high",title:"Bug",problem:"[new] It fails.",fix:"Fix it.",proof:{command:"node t",output:"failed"}};
+      console.log(JSON.stringify({type:"text",part:{text:JSON.stringify({findings:[finding]})}}));
+      console.log(JSON.stringify({type:"step_finish",part:{reason:"stop"}}));
+    `),
   });
 
   try {
@@ -215,6 +219,90 @@ test("action smoke test posts one inline finding", async () => {
   assert.match(output, /findings=1/);
   assert.match(output, /review_id=42/);
   assert.match(output, /posted=true/);
+});
+
+test("dry-run reports only blocking findings as would-post inline comments", async () => {
+  const { dir, baseSha, headSha } = makeRepo();
+  const github = await fakeGitHub(headSha, [
+    { filename: "f.js", patch: "@@ -1,0 +2 @@\n+bug();" },
+  ]);
+  const outputPath = path.join(tempDir("opencode-pr-review-output-"), "out");
+  fs.writeFileSync(outputPath, "");
+  const bin = fakeOpencodeScript(`
+    const findings = [
+      {path:"f.js",line:2,severity:"high",title:"Real bug",problem:"[new] breaks",fix:"Fix it.",proof:{command:"node t",output:"failed"}},
+      {path:"f.js",line:2,severity:"medium",title:"Small note",problem:"[new] minor",fix:"Tidy it."}
+    ];
+    console.log(JSON.stringify({type:"text",part:{text:JSON.stringify({findings})}}));
+    console.log(JSON.stringify({type:"step_finish",part:{reason:"stop"}}));
+  `);
+  Object.assign(process.env, {
+    GITHUB_EVENT_NAME: "pull_request",
+    GITHUB_REPOSITORY: "owner/repo",
+    GITHUB_EVENT_PATH: pullEvent(headSha, baseSha),
+    GITHUB_WORKSPACE: dir,
+    GITHUB_API_URL: github.url,
+    GITHUB_OUTPUT: outputPath,
+    RUNNER_TEMP: tempDir("opencode-pr-review-temp-"),
+    INPUT_OPENCODE_API_KEY: "oc_test_key",
+    INPUT_GITHUB_TOKEN: "gh_test_token",
+    INPUT_DRY_RUN: "true",
+    OPENCODE_BIN: bin,
+  });
+  try {
+    assert.equal(await main(), 0);
+  } finally {
+    await github.close();
+  }
+  assert.equal(github.posted, undefined);
+  const output = fs.readFileSync(outputPath, "utf8");
+  assert.match(output, /findings=1/);
+});
+
+test("non-blocking findings go into the summary comment, not inline threads", async () => {
+  const { dir, baseSha, headSha } = makeRepo();
+  const github = await fakeGitHub(headSha, [
+    { filename: "f.js", patch: "@@ -1,0 +2 @@\n+bug();" },
+  ]);
+  const outputPath = path.join(tempDir("opencode-pr-review-output-"), "out");
+  fs.writeFileSync(outputPath, "");
+  const bin = fakeOpencodeScript(`
+    const findings = [
+      {path:"f.js",line:2,severity:"high",title:"Real bug",problem:"[new] breaks",fix:"Fix it.",proof:{command:"node t",output:"failed"}},
+      {path:"f.js",line:2,severity:"medium",title:"Small note",problem:"[new] minor",fix:"Tidy it."},
+      {path:"f.js",line:2,severity:"low",title:"Style note",problem:"[old] existing",fix:"Later."}
+    ];
+    console.log(JSON.stringify({type:"text",part:{text:JSON.stringify({findings})}}));
+    console.log(JSON.stringify({type:"step_finish",part:{reason:"stop"}}));
+  `);
+  Object.assign(process.env, {
+    GITHUB_EVENT_NAME: "pull_request",
+    GITHUB_REPOSITORY: "owner/repo",
+    GITHUB_EVENT_PATH: pullEvent(headSha, baseSha),
+    GITHUB_WORKSPACE: dir,
+    GITHUB_API_URL: github.url,
+    GITHUB_OUTPUT: outputPath,
+    RUNNER_TEMP: tempDir("opencode-pr-review-temp-"),
+    INPUT_OPENCODE_API_KEY: "oc_test_key",
+    INPUT_GITHUB_TOKEN: "gh_test_token",
+    INPUT_SEVERITY_THRESHOLD: "low",
+    OPENCODE_BIN: bin,
+  });
+  try {
+    assert.equal(await main(), 0);
+  } finally {
+    await github.close();
+  }
+  assert.equal(github.posted.comments.length, 1);
+  assert.equal(github.posted.comments[0].line, 2);
+  assert.match(
+    github.posted.body,
+    /Blocking findings are inline; notes are below\./,
+  );
+  assert.match(github.posted.body, /Small note/);
+  assert.match(github.posted.body, /Style note/);
+  assert.doesNotMatch(github.posted.body, /Real bug/);
+  assert.match(github.posted.body, /opencode-pr-review:v2/);
 });
 
 async function fakeGitHub(headSha, files) {

@@ -41,8 +41,9 @@ import {
 import { buildPrompt } from "./build-prompt.mjs";
 import { OpenCodeError, runOpencode } from "./run-opencode.mjs";
 import { extractJson, validateFindings } from "./parse-findings.mjs";
-import { renderComment, renderSummary } from "./render.mjs";
+import { renderComment, renderNote, renderSummary } from "./render.mjs";
 import { findExistingReview, postReview } from "./post-review.mjs";
+import { isBlockingFinding } from "./blocking.mjs";
 import {
   emptyUsage,
   formatRunLine,
@@ -723,6 +724,12 @@ async function deliver(context, review) {
     ...finding,
     body: renderComment(finding, inputs.reviewerId),
   }));
+  const blocking = review.findings.filter((finding) =>
+    isBlockingFinding(finding),
+  );
+  const notes = review.findings
+    .filter((finding) => !isBlockingFinding(finding))
+    .map((finding) => renderNote(finding, inputs.reviewerId));
   const body = renderSummary({
     findings: review.findings,
     omitted: review.omitted,
@@ -733,6 +740,8 @@ async function deliver(context, review) {
     reviewerId: inputs.reviewerId,
     sinceSha: context.sinceSha,
     posted: inputs.post === "review",
+    inlineCount: blocking.length,
+    notes,
     ...(review.stopReason === "step-limit" && review.maxSteps
       ? { stepLimit: review.maxSteps }
       : {}),
@@ -799,13 +808,16 @@ async function deliver(context, review) {
     );
   }
 
+  const blockingFindings = findings.filter((finding) =>
+    isBlockingFinding(finding),
+  );
   const result = await postReview({
     client: context.client,
     pullNumber: context.pullNumber,
     headSha,
     baseSha,
     body,
-    findings,
+    findings: blockingFindings,
     force: inputs.force,
     dryRun: inputs.dryRun,
     botLogin: context.botLogin,
