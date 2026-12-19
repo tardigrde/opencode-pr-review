@@ -808,13 +808,16 @@ async function deliver(context, review) {
     );
   }
 
+  const blockingFindings = findings.filter((finding) =>
+    isBlockingFinding(finding),
+  );
   const result = await postReview({
     client: context.client,
     pullNumber: context.pullNumber,
     headSha,
     baseSha,
     body,
-    findings: findings.filter((finding) => isBlockingFinding(finding)),
+    findings: blockingFindings,
     force: inputs.force,
     dryRun: inputs.dryRun,
     botLogin: context.botLogin,

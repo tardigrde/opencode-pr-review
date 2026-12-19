@@ -64,12 +64,47 @@ describe("blocking findings", () => {
         title: "Vault write",
         problem: "[new] writes a note outside the guard",
       },
+      {
+        severity: "medium",
+        title: "Writes to the vault",
+        problem: "[new] bypasses ignored paths",
+      },
+      {
+        severity: "low",
+        title: "Writes to a note",
+        problem: "[new] no check",
+      },
+      {
+        severity: "low",
+        title: "Deletes files",
+        problem: "[new] no guard",
+      },
+      {
+        severity: "medium",
+        title: "Bypasses approval",
+        problem: "[new] card skipped",
+      },
+      {
+        severity: "medium",
+        title: "Skips permission check",
+        problem: "[new] guard missing",
+      },
+      {
+        severity: "medium",
+        title: "Exposes the access token",
+        problem: "[new] returned to caller",
+      },
+      {
+        severity: "medium",
+        title: "Logs the OAuth token",
+        problem: "[new] debug output",
+      },
     ]) {
       assert.equal(isBlockingFinding(finding), true, finding.title);
     }
   });
 
-  test("old findings and ordinary policy, denial or write wording do not block", () => {
+  test("old findings and ordinary policy, denial, disabled UI or write wording do not block", () => {
     for (const finding of [
       {
         severity: "medium",
@@ -85,6 +120,16 @@ describe("blocking findings", () => {
         severity: "medium",
         title: "The deny rule hides the real error",
         problem: "[new] read-only user cannot allow; existing policy rejects",
+      },
+      {
+        severity: "low",
+        title: "Deny button is disabled",
+        problem: "[new] wrong disabled state",
+      },
+      {
+        severity: "low",
+        title: "Allow control is disabled",
+        problem: "[new] wrong disabled state",
       },
       {
         severity: "high",
