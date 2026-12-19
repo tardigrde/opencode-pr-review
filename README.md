@@ -112,7 +112,7 @@ with a small environment allowlist and disables project config and plugins.
 | `max-steps`           | none                              | Optional step limit for the model, from 1 to 1000  |
 | `dry-run`             | `false`                           | Print the payload and do not post                  |
 | `force`               | `false`                           | Post even when a review marker exists at this head |
-| `opencode-version`    | `2.5.1`                           | Exact OpenCode CLI version                         |
+| `opencode-version`    | `2.6.4`                           | Exact OpenCode CLI version                         |
 | `reviewer-id`         | `default`                         | Reviewer name; markers and `force` work per id     |
 | `focus`               | empty                             | Extra focus for this reviewer                      |
 | `post`                | `review`                          | `review` posts; `none` writes only the JSON file   |
