@@ -6,7 +6,7 @@ const DEFAULTS = {
   severityThreshold: "medium",
   maxDiffBytes: 300000,
   timeoutSeconds: 1800,
-  opencodeVersion: "2.5.1",
+  opencodeVersion: "2.6.7",
   reviewerId: "default",
 };
 
